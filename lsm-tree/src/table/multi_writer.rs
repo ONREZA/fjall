@@ -2,12 +2,16 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::{filter::BloomConstructionPolicy, writer::Writer};
+use super::{filter::BloomConstructionPolicy, partition::PartitionCut, writer::Writer};
 use crate::{
     blob_tree::handle::BlobIndirection, table::writer::LinkedFile, value::InternalValue,
     vlog::BlobFileId, Checksum, CompressionType, HashMap, SequenceNumberCounter, TableId, UserKey,
 };
 use std::path::PathBuf;
+
+pub(crate) fn partition_prefix(key: &[u8], bytes: u8) -> &[u8] {
+    key.get(..usize::from(bytes)).unwrap_or(key)
+}
 
 /// Like `Writer` but will rotate to a new table, once a table grows larger than `target_size`
 ///
@@ -31,7 +35,12 @@ pub struct MultiWriter {
     /// resulting in a sorted "run" of tables
     pub target_size: u64,
 
-    results: Vec<(TableId, Checksum)>,
+    results: Vec<(TableId, Checksum, u64)>,
+
+    sst_io: Option<(
+        std::sync::Arc<crate::tree::io_stats::SstIoCounters>,
+        crate::tree::io_stats::SstIoKind,
+    )>,
 
     table_id_generator: SequenceNumberCounter,
 
@@ -43,6 +52,11 @@ pub struct MultiWriter {
     bloom_policy: BloomConstructionPolicy,
 
     current_key: Option<UserKey>,
+
+    /// Inclusive byte endpoints and exclusive prefix starts for physical partitions.
+    cuts: Vec<PartitionCut>,
+    next_split: usize,
+    partition_prefix_len: u8,
 
     linked_blobs: HashMap<BlobFileId, LinkedFile>,
 
@@ -77,6 +91,7 @@ impl MultiWriter {
 
             target_size,
             results: Vec::new(),
+            sst_io: None,
             table_id_generator,
             writer,
 
@@ -89,9 +104,22 @@ impl MultiWriter {
             bloom_policy: BloomConstructionPolicy::default(),
 
             current_key: None,
+            cuts: Vec::new(),
+            next_split: 0,
+            partition_prefix_len: 0,
 
             linked_blobs: HashMap::default(),
         })
+    }
+
+    pub(crate) fn use_sst_io(
+        mut self,
+        counters: std::sync::Arc<crate::tree::io_stats::SstIoCounters>,
+        kind: crate::tree::io_stats::SstIoKind,
+    ) -> Self {
+        self.writer = self.writer.use_sst_io(counters.clone(), kind);
+        self.sst_io = Some((counters, kind));
+        self
     }
 
     pub fn register_blob(&mut self, indirection: BlobIndirection) {
@@ -177,6 +205,27 @@ impl MultiWriter {
         self
     }
 
+    pub(crate) fn table_partition_prefix_len(mut self, bytes: u8) -> Self {
+        self.partition_prefix_len = bytes;
+        self
+    }
+
+    /// Adds inclusive maximum keys that force a table cut before the next
+    /// distinct user key. Size-based cuts remain enabled.
+    #[cfg(test)]
+    #[must_use]
+    pub fn split_after_keys(self, keys: Vec<UserKey>) -> Self {
+        self.split_at_cuts(keys.into_iter().map(PartitionCut::after).collect())
+    }
+
+    pub(crate) fn split_at_cuts(mut self, mut cuts: Vec<PartitionCut>) -> Self {
+        cuts.sort_unstable();
+        cuts.dedup();
+        self.cuts = cuts;
+        self.next_split = 0;
+        self
+    }
+
     /// Flushes the current writer, stores its metadata, and sets up a new writer for the next table
     fn rotate(&mut self) -> crate::Result<()> {
         log::debug!("Rotating table writer");
@@ -200,6 +249,9 @@ impl MultiWriter {
             new_writer = new_writer.use_partitioned_filter();
         }
 
+        if let Some((counters, kind)) = &self.sst_io {
+            new_writer = new_writer.use_sst_io(counters.clone(), *kind);
+        }
         let mut old_writer = std::mem::replace(&mut self.writer, new_writer);
 
         for linked in self.linked_blobs.values() {
@@ -212,8 +264,8 @@ impl MultiWriter {
         }
         self.linked_blobs.clear();
 
-        if let Some((table_id, checksum)) = old_writer.finish()? {
-            self.results.push((table_id, checksum));
+        if let Some(receipt) = old_writer.finish_with_size()? {
+            self.results.push(receipt);
         }
 
         Ok(())
@@ -224,11 +276,28 @@ impl MultiWriter {
         let is_next_key = self.current_key.as_ref() < Some(&item.key.user_key);
 
         if is_next_key {
-            self.current_key = Some(item.key.user_key.clone());
+            let mut crossed_split = false;
+            while self
+                .cuts
+                .get(self.next_split)
+                .is_some_and(|cut| cut.crossed_by(&item.key.user_key))
+            {
+                self.next_split += 1;
+                crossed_split = true;
+            }
 
-            if *self.writer.meta.file_pos >= self.target_size {
+            let crossed_prefix = self.current_key.as_ref().is_some_and(|key| {
+                partition_prefix(key, self.partition_prefix_len)
+                    != partition_prefix(&item.key.user_key, self.partition_prefix_len)
+            });
+            if self.current_key.is_some()
+                && (crossed_split
+                    || crossed_prefix
+                    || *self.writer.meta.file_pos >= self.target_size)
+            {
                 self.rotate()?;
             }
+            self.current_key = Some(item.key.user_key.clone());
         }
 
         self.writer.write(item)?;
@@ -239,7 +308,15 @@ impl MultiWriter {
     /// Finishes the last table, making sure all data is written durably
     ///
     /// Returns the metadata of created tables
-    pub fn finish(mut self) -> crate::Result<Vec<(TableId, Checksum)>> {
+    pub fn finish(self) -> crate::Result<Vec<(TableId, Checksum)>> {
+        Ok(self
+            .finish_with_sizes()?
+            .into_iter()
+            .map(|(id, checksum, _)| (id, checksum))
+            .collect())
+    }
+
+    pub(crate) fn finish_with_sizes(mut self) -> crate::Result<Vec<(TableId, Checksum, u64)>> {
         for linked in self.linked_blobs.values() {
             self.writer.link_blob_file(
                 linked.blob_file_id,
@@ -249,8 +326,8 @@ impl MultiWriter {
             );
         }
 
-        if let Some((table_id, checksum)) = self.writer.finish()? {
-            self.results.push((table_id, checksum));
+        if let Some(receipt) = self.writer.finish_with_size()? {
+            self.results.push(receipt);
         }
 
         Ok(self.results)

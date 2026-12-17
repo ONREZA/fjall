@@ -59,6 +59,7 @@ impl Checksum {
 pub struct ChecksummedWriter<W: std::io::Write> {
     inner: W,
     hasher: xxhash_rust::xxh3::Xxh3Default,
+    bytes_written: u64,
 }
 
 impl<W: std::io::Write + std::io::Seek> std::io::Seek for ChecksummedWriter<W> {
@@ -72,7 +73,12 @@ impl<W: std::io::Write> ChecksummedWriter<W> {
         Self {
             inner: writer,
             hasher: xxhash_rust::xxh3::Xxh3Default::new(),
+            bytes_written: 0,
         }
+    }
+
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.bytes_written
     }
 
     pub fn checksum(&self) -> Checksum {
@@ -91,6 +97,8 @@ impl<W: std::io::Write> std::io::Write for ChecksummedWriter<W> {
 
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.hasher.update(buf);
-        self.inner.write(buf)
+        let written = self.inner.write(buf)?;
+        self.bytes_written += written as u64;
+        Ok(written)
     }
 }

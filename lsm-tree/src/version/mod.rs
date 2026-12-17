@@ -4,6 +4,7 @@
 
 mod blob_file_list;
 mod optimize;
+mod partition;
 mod persist;
 pub mod recovery;
 pub mod run;
@@ -487,7 +488,13 @@ impl Version {
         diff: Option<FragmentationMap>,
         new_blob_files: Vec<BlobFile>,
         blob_files_to_drop: &HashSet<BlobFileId>,
-    ) -> Self {
+    ) -> crate::Result<Self> {
+        let insertion_position = if dest_level == 0 {
+            self.l0_merge_position(old_ids)
+                .ok_or(crate::Error::InvalidPartition)?
+        } else {
+            0
+        };
         let id = self.id + 1;
 
         let mut levels = vec![];
@@ -507,7 +514,7 @@ impl Version {
 
             if level_idx == dest_level {
                 if let Some(run) = Run::new(new_tables.to_vec()) {
-                    runs.insert(0, run);
+                    runs.insert(insertion_position, run);
                 }
             }
 
@@ -549,7 +556,7 @@ impl Version {
             self.gc_stats.clone()
         };
 
-        Self {
+        Ok(Self {
             inner: Arc::new(VersionInner {
                 id,
                 tree_type: self.tree_type,
@@ -557,7 +564,7 @@ impl Version {
                 blob_files: value_log,
                 gc_stats,
             }),
-        }
+        })
     }
 
     pub fn with_moved(&self, ids: &[TableId], dest_level: usize) -> Self {
@@ -702,3 +709,6 @@ impl Version {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod l0_merge_tests;

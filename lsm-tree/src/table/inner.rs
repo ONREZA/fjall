@@ -30,6 +30,12 @@ pub struct Inner {
     #[doc(hidden)]
     pub metadata: ParsedMeta,
 
+    /// Full immutable SST length, cached on open; never persisted.
+    pub(crate) physical_file_bytes: u64,
+
+    /// Full file bytes from a fresh completed writer; absent on recovery.
+    pub(crate) completed_file_bytes: Option<u64>,
+
     /// Parsed region block handles
     #[doc(hidden)]
     pub regions: ParsedRegions,
@@ -54,6 +60,9 @@ pub struct Inner {
     ///
     /// May be kept alive until all Arcs to the table have been dropped (to facilitate snapshots)
     pub is_deleted: AtomicBool,
+
+    /// Cleanup ticket installed when a committed manifest removes this file.
+    pub(crate) deletion_ticket: OnceLock<Arc<crate::reclaim::Ticket>>,
 
     pub(super) checksum: Checksum,
 
@@ -82,16 +91,23 @@ impl Drop for Inner {
         if self.is_deleted.load(std::sync::atomic::Ordering::Acquire) {
             log::trace!("Cleanup deleted table {global_id:?} at {:?}", self.path);
 
-            if let Err(e) = std::fs::remove_file(&*self.path) {
-                log::warn!(
-                    "Failed to cleanup deleted table {global_id:?} at {:?}: {e:?}",
-                    self.path,
-                );
+            let unlink = std::fs::remove_file(&*self.path);
+            if let Err(e) = &unlink {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "Failed to cleanup deleted table {global_id:?} at {:?}: {e:?}",
+                        self.path,
+                    );
+                }
             }
 
             self.file_accessor.as_descriptor_table().inspect(|d| {
                 d.remove_for_table(&global_id);
             });
+
+            if let Some(ticket) = self.deletion_ticket.get() {
+                ticket.record_drop_unlink(&unlink);
+            }
         }
     }
 }

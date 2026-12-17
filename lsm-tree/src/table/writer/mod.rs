@@ -92,6 +92,11 @@ pub struct Writer {
     linked_blob_files: Vec<LinkedFile>,
 
     initial_level: u8,
+
+    sst_io: Option<(
+        std::sync::Arc<crate::tree::io_stats::SstIoCounters>,
+        crate::tree::io_stats::SstIoKind,
+    )>,
 }
 
 impl Writer {
@@ -103,6 +108,7 @@ impl Writer {
 
         Ok(Self {
             initial_level,
+            sst_io: None,
 
             meta: meta::Metadata::default(),
 
@@ -365,10 +371,25 @@ impl Writer {
         Ok(())
     }
 
-    // TODO: split meta writing into new function
-    #[expect(clippy::too_many_lines)]
     /// Finishes the table, making sure all data is written durably
-    pub fn finish(mut self) -> crate::Result<Option<(TableId, Checksum)>> {
+    pub fn finish(self) -> crate::Result<Option<(TableId, Checksum)>> {
+        Ok(self
+            .finish_with_size()?
+            .map(|(id, checksum, _)| (id, checksum)))
+    }
+
+    pub(crate) fn use_sst_io(
+        mut self,
+        counters: std::sync::Arc<crate::tree::io_stats::SstIoCounters>,
+        kind: crate::tree::io_stats::SstIoKind,
+    ) -> Self {
+        self.sst_io = Some((counters, kind));
+        self
+    }
+
+    // Preserve the existing public finish receipt and disk format.
+    #[expect(clippy::too_many_lines)]
+    pub(crate) fn finish_with_size(mut self) -> crate::Result<Option<(TableId, Checksum, u64)>> {
         use std::io::Write;
 
         self.spill_block()?;
@@ -517,6 +538,7 @@ impl Writer {
         // and flush & fsync the table file
         let mut checksum = self.file_writer.into_inner()?;
         checksum.inner_mut().get_mut().sync_all()?;
+        let completed_bytes = checksum.bytes_written();
         let checksum = checksum.checksum();
 
         // IMPORTANT: fsync folder on Unix
@@ -535,7 +557,10 @@ impl Writer {
             *self.meta.file_pos / 1_024 / 1_024,
         );
 
-        Ok(Some((self.table_id, checksum)))
+        if let Some((counters, kind)) = &self.sst_io {
+            counters.created(*kind, completed_bytes);
+        }
+        Ok(Some((self.table_id, checksum, completed_bytes)))
     }
 }
 

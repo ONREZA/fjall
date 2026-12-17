@@ -10,13 +10,13 @@ pub mod scanner;
 pub mod writer;
 
 use crate::{
-    blob_tree::FragmentationMap, file_accessor::FileAccessor, vlog::BlobFileId, Checksum,
-    GlobalTableId, TreeId,
+    blob_tree::FragmentationMap, file_accessor::FileAccessor, reclaim::Reclaimer, vlog::BlobFileId,
+    Checksum, GlobalTableId, TreeId,
 };
 pub use meta::Metadata;
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{atomic::AtomicBool, Arc, OnceLock},
 };
 
 /// A blob file is an immutable, sorted, contiguous file that contains large key-value pairs (blobs)
@@ -35,6 +35,9 @@ pub struct Inner {
 
     /// Whether this blob file is deleted (logically)
     pub is_deleted: AtomicBool,
+
+    /// Cleanup ticket installed when a committed manifest removes this file.
+    pub(crate) deletion_ticket: OnceLock<Arc<crate::reclaim::Ticket>>,
 
     pub checksum: Checksum,
 
@@ -56,17 +59,24 @@ impl Drop for Inner {
                 self.path.display(),
             );
 
-            if let Err(e) = std::fs::remove_file(&*self.path) {
-                log::warn!(
-                    "Failed to cleanup deleted blob file {:?} at {}: {e:?}",
-                    self.id,
-                    self.path.display(),
-                );
+            let unlink = std::fs::remove_file(&*self.path);
+            if let Err(e) = &unlink {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "Failed to cleanup deleted blob file {:?} at {}: {e:?}",
+                        self.id,
+                        self.path.display(),
+                    );
+                }
             }
 
             self.file_accessor
                 .as_descriptor_table()
                 .inspect(|d| d.remove_for_blob_file(&self.global_id()));
+
+            if let Some(ticket) = self.deletion_ticket.get() {
+                ticket.record_drop_unlink(&unlink);
+            }
         }
     }
 }
@@ -90,7 +100,10 @@ impl std::hash::Hash for BlobFile {
 }
 
 impl BlobFile {
-    pub(crate) fn mark_as_deleted(&self) {
+    pub(crate) fn mark_as_deleted(&self, reclaimer: &Reclaimer) {
+        self.0
+            .deletion_ticket
+            .get_or_init(|| reclaimer.register(&self.0.path));
         self.0
             .is_deleted
             .store(true, std::sync::atomic::Ordering::Release);

@@ -22,7 +22,10 @@ use crate::{
     BlobFile, Config, HashSet, InternalValue, SeqNo, SequenceNumberCounter, Table, TableId,
 };
 use std::{
-    sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard,
+    },
     time::Instant,
 };
 
@@ -30,6 +33,32 @@ use std::{
 use crate::metrics::Metrics;
 
 pub type CompactionReader<'a> = Box<dyn Iterator<Item = crate::Result<InternalValue>> + 'a>;
+
+/// Reports only a manifest change committed by this compaction call.
+#[derive(Default)]
+pub struct CommitReport {
+    committed: AtomicBool,
+    output_bytes: AtomicU64,
+}
+
+impl CommitReport {
+    fn committed(&self, output_bytes: u64) {
+        self.output_bytes.store(output_bytes, Ordering::Relaxed);
+        self.committed.store(true, Ordering::Release);
+    }
+
+    pub fn result(&self) -> (bool, u64) {
+        let committed = self.committed.load(Ordering::Acquire);
+        (
+            committed,
+            if committed {
+                self.output_bytes.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+        )
+    }
+}
 
 /// Compaction options
 pub struct Options {
@@ -60,6 +89,16 @@ pub struct Options {
 
     pub compaction_state: Arc<Mutex<CompactionState>>,
 
+    pub reclaimer: Arc<crate::reclaim::Reclaimer>,
+
+    pub commit_report: Option<Arc<CommitReport>>,
+
+    pub(crate) sst_io: Arc<crate::tree::io_stats::SstIoCounters>,
+    pub(crate) sst_io_kind: crate::tree::io_stats::SstIoKind,
+
+    /// Frozen physical SST cut boundaries observed when this worker starts.
+    pub(crate) maintenance_cuts: Vec<crate::table::partition::PartitionCut>,
+
     #[cfg(feature = "metrics")]
     pub metrics: Arc<Metrics>,
 }
@@ -79,6 +118,11 @@ impl Options {
             mvcc_gc_watermark: 0,
 
             compaction_state: tree.compaction_state.clone(),
+            reclaimer: tree.reclaimer.clone(),
+            commit_report: None,
+            sst_io: tree.sst_io.clone(),
+            sst_io_kind: crate::tree::io_stats::SstIoKind::OrdinaryMerge,
+            maintenance_cuts: tree.active_maintenance_cuts(),
 
             #[cfg(feature = "metrics")]
             metrics: tree.metrics.clone(),
@@ -196,9 +240,9 @@ fn move_tables(
         .should_decline_compaction(payload.table_ids.iter().copied())
     {
         log::warn!(
-        "Compaction task created by {:?} contained hidden tables, declining to run it - please report this at https://github.com/fjall-rs/lsm-tree/issues/new?template=bug_report.md",
-        opts.strategy.get_name(),
-    );
+            "Compaction task created by {:?} contained hidden tables, declining to run it - please report this at https://github.com/fjall-rs/lsm-tree/issues/new?template=bug_report.md",
+            opts.strategy.get_name(),
+        );
         return Ok(());
     }
 
@@ -237,6 +281,10 @@ fn move_tables(
         &opts.global_seqno,
         &opts.visible_seqno,
     )?;
+
+    if let Some(report) = &opts.commit_report {
+        report.committed(0);
+    }
 
     if let Err(e) = version_history_lock.maintenance(&opts.config.path, opts.mvcc_gc_watermark) {
         log::error!("Manifest maintenance failed: {e:?}");
@@ -546,7 +594,13 @@ fn merge_tables(
             .version
             .get_table(id)
             .is_none()
-    }) {
+    }) || (payload.dest_level == 0
+        && version_history_lock
+            .latest_version()
+            .version
+            .l0_merge_position(&payload.table_ids.iter().copied().collect::<Vec<_>>())
+            .is_none())
+    {
         log::debug!("Input table(s) are not referenced anymore; skipping result installation");
 
         compaction_state
@@ -572,7 +626,7 @@ fn merge_tables(
         })?
         .unwrap_or_default();
 
-    compactor
+    let output_bytes = compactor
         .finish(
             &mut version_history_lock,
             opts,
@@ -591,15 +645,20 @@ fn merge_tables(
                 .show(payload.table_ids.iter().copied());
         })?;
 
+    if let Some(report) = &opts.commit_report {
+        report.committed(output_bytes);
+    }
+
     compaction_state
         .hidden_set_mut()
         .show(payload.table_ids.iter().copied());
 
-    version_history_lock
+    if version_history_lock
         .maintenance(&opts.config.path, opts.mvcc_gc_watermark)
-        .inspect_err(|e| {
-            log::error!("Manifest maintenance failed: {e:?}");
-        })?;
+        .is_err()
+    {
+        log::warn!("Manifest maintenance deferred after compaction commit");
+    }
 
     drop(version_history_lock);
     drop(compaction_state);
@@ -668,23 +727,29 @@ fn drop_tables(
         &opts.visible_seqno,
     )?;
 
-    if let Err(e) = version_history_lock.maintenance(&opts.config.path, opts.mvcc_gc_watermark) {
-        log::error!("Manifest maintenance failed: {e:?}");
-        return Err(e);
+    if let Some(report) = &opts.commit_report {
+        report.committed(0);
     }
-
-    drop(version_history_lock);
 
     // NOTE: If the application were to crash >here< it's fine
     // The tables are not referenced anymore, and will be
     // cleaned up upon recovery
     for table in tables {
-        table.mark_as_deleted();
+        table.mark_as_deleted(&opts.reclaimer);
     }
 
     for blob_file in dropped_blob_files {
-        blob_file.mark_as_deleted();
+        blob_file.mark_as_deleted(&opts.reclaimer);
     }
+
+    if version_history_lock
+        .maintenance(&opts.config.path, opts.mvcc_gc_watermark)
+        .is_err()
+    {
+        log::warn!("Manifest maintenance deferred after table drop commit");
+    }
+
+    drop(version_history_lock);
 
     drop(compaction_state);
 
@@ -708,6 +773,73 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
     use test_log::test;
+
+    // A bottom-level rewrite must preserve a held snapshot and reclaim the
+    // obsolete value once the native GC watermark advances without new writes.
+    #[test]
+    fn in_place_bottom_merge_respects_mvcc_and_reclaims_without_writes() -> crate::Result<()> {
+        struct BottomTable;
+
+        impl CompactionStrategy for BottomTable {
+            fn get_name(&self) -> &'static str {
+                "BottomTable"
+            }
+
+            fn choose(
+                &self,
+                version: &Version,
+                config: &TreeConfig,
+                _: &CompactionState,
+            ) -> Choice {
+                let last = usize::from(config.level_count - 1);
+                let Some(table) = version
+                    .level(last)
+                    .and_then(|level| level.first_run())
+                    .and_then(|run| run.first())
+                else {
+                    return Choice::DoNothing;
+                };
+                Choice::Merge(Input {
+                    table_ids: [table.id()].into_iter().collect(),
+                    dest_level: config.level_count - 1,
+                    canonical_level: config.level_count - 1,
+                    target_size: 64_000_000,
+                })
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let tree = TreeConfig::new(
+            &folder,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .open()?;
+        let old = vec![7; 64 * 1024];
+        tree.insert("key", &old, 0);
+        tree.flush_active_memtable(0)?;
+        tree.remove("key", 1);
+        tree.flush_active_memtable(0)?;
+        tree.major_compact(64_000_000, 0)?;
+        assert!(tree.get("key", 1)?.as_deref() == Some(old.as_slice()));
+        assert!(tree.get("key", 2)?.is_none());
+
+        let before = tree
+            .current_version()
+            .level(6)
+            .map_or(0, |level| level.size());
+        tree.compact(Arc::new(BottomTable), 0)?;
+        assert!(tree.get("key", 1)?.as_deref() == Some(old.as_slice()));
+        assert!(tree.get("key", 2)?.is_none());
+        tree.compact(Arc::new(BottomTable), 2)?;
+        assert!(tree.get("key", 2)?.is_none());
+        let after = tree
+            .current_version()
+            .level(6)
+            .map_or(0, |level| level.size());
+        assert!(after < before, "bottom rewrite must remove retired value");
+        Ok(())
+    }
 
     #[test]
     fn compaction_stream_run_not_found() -> crate::Result<()> {
@@ -1054,7 +1186,10 @@ mod tests {
         tree.clear()?;
         assert_eq!(0, tree.table_count());
 
-        tree.compact(Arc::new(StaleMove(table_ids)), 0)?;
+        let (committed, output_bytes) =
+            tree.compact_with_report(Arc::new(StaleMove(table_ids)), 0)?;
+        assert!(!committed);
+        assert_eq!(0, output_bytes);
         assert_eq!(0, tree.table_count());
 
         Ok(())
@@ -1083,7 +1218,7 @@ mod tests {
             _: ItemAccessor<'_>,
             _: &FilterContext,
         ) -> crate::Result<Verdict> {
-            if let Some(tree) = self.0.lock().unwrap().take() {
+            if let Some(tree) = self.0.lock().expect("lock is poisoned").take() {
                 tree.clear()?;
             }
             Ok(Verdict::Keep)
@@ -1110,11 +1245,106 @@ mod tests {
         tree.flush_active_memtable(0)?;
         assert_eq!(1, tree.table_count());
 
-        *handle.lock().unwrap() = Some(tree.clone());
+        *handle.lock().expect("lock is poisoned") = Some(tree.clone());
 
-        tree.compact(Arc::new(crate::compaction::major::Strategy::default()), 0)?;
+        let (committed, output_bytes) =
+            tree.compact_with_report(Arc::new(crate::compaction::major::Strategy::default()), 0)?;
+        assert!(!committed);
+        assert_eq!(0, output_bytes);
         assert_eq!(0, tree.table_count());
 
+        Ok(())
+    }
+
+    struct FlushMidCompaction(Arc<Mutex<Option<AnyTree>>>);
+
+    impl Factory for FlushMidCompaction {
+        fn name(&self) -> &str {
+            "FlushMidCompaction"
+        }
+
+        fn make_filter(&self, _: &FilterContext) -> Box<dyn CompactionFilter> {
+            Box::new(FlushMidCompactionFilter(self.0.clone()))
+        }
+    }
+
+    struct FlushMidCompactionFilter(Arc<Mutex<Option<AnyTree>>>);
+
+    impl CompactionFilter for FlushMidCompactionFilter {
+        fn filter_item(
+            &mut self,
+            _: ItemAccessor<'_>,
+            _: &FilterContext,
+        ) -> crate::Result<Verdict> {
+            let tree = { self.0.lock().expect("lock is poisoned").take() };
+            if let Some(tree) = tree {
+                tree.insert("concurrent", "value", 1);
+                tree.flush_active_memtable(0)?;
+            }
+            Ok(Verdict::Keep)
+        }
+    }
+
+    #[test]
+    fn compaction_report_excludes_concurrent_flush_output() -> crate::Result<()> {
+        let folder = crate::get_tmp_folder();
+        let handle = Arc::new(Mutex::new(None));
+        let tree = TreeConfig::new(
+            &folder,
+            SequenceNumberCounter::default(),
+            SequenceNumberCounter::default(),
+        )
+        .with_compaction_filter_factory(Some(Arc::new(FlushMidCompaction(handle.clone()))))
+        .open()?;
+        tree.insert("old", "value", 0);
+        tree.flush_active_memtable(0)?;
+        let before = tree.native_sst_io();
+        assert_eq!(1, before.flush.created_files);
+        assert_eq!(before.flush.created_files, before.flush.installed_files);
+        assert_eq!(before.flush.created_bytes, before.flush.installed_bytes);
+        assert_eq!(crate::SstOutputSnapshot::default(), before.ordinary_merge);
+        *handle.lock().expect("lock is poisoned") = Some(tree.clone());
+
+        let (committed, output_bytes) =
+            tree.compact_with_report(Arc::new(crate::compaction::major::Strategy::default()), 0)?;
+        assert!(committed);
+        assert_eq!(Some(&b"value"[..]), tree.get("old", 2)?.as_deref());
+        assert_eq!(Some(&b"value"[..]), tree.get("concurrent", 2)?.as_deref());
+        assert_eq!(
+            1,
+            tree.current_version()
+                .level(0)
+                .map_or(0, |level| level.table_count())
+        );
+        let after = tree.native_sst_io();
+        let version = tree.current_version();
+        let physical_bytes = |level| -> crate::Result<u64> {
+            version
+                .level(level)
+                .into_iter()
+                .flat_map(|level| level.iter())
+                .flat_map(|run| run.iter())
+                .try_fold(0, |sum, table| {
+                    Ok(sum + std::fs::metadata(&*table.path)?.len())
+                })
+        };
+        assert_eq!(2, after.flush.created_files);
+        assert_eq!(2, after.flush.installed_files);
+        assert_eq!(
+            physical_bytes(0)?,
+            after.flush.created_bytes - before.flush.created_bytes
+        );
+        assert_eq!(after.flush.created_bytes, after.flush.installed_bytes);
+        assert_eq!(1, after.ordinary_merge.created_files);
+        assert_eq!(1, after.ordinary_merge.installed_files);
+        assert_eq!(physical_bytes(6)?, after.ordinary_merge.created_bytes);
+        assert_eq!(
+            after.ordinary_merge.created_bytes,
+            after.ordinary_merge.installed_bytes
+        );
+        assert_eq!(output_bytes, physical_bytes(6)?);
+        assert_eq!(after.ordinary_merge.installed_bytes, output_bytes);
+        assert_eq!(crate::SstOutputSnapshot::default(), after.maintenance);
         Ok(())
     }
 }

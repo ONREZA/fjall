@@ -70,6 +70,10 @@ pub struct CreateOptions {
     #[doc(hidden)]
     pub index_block_compression_policy: CompressionPolicy,
 
+    /// Prefix bytes kept in separate physical SSTs; zero disables partitioning.
+    #[doc(hidden)]
+    pub table_partition_prefix_len: u8,
+
     pub(crate) manual_journal_persist: bool,
 
     #[doc(hidden)]
@@ -87,6 +91,7 @@ impl Default for CreateOptions {
 
         Self {
             manual_journal_persist: false,
+            table_partition_prefix_len: 0,
 
             max_memtable_size: /* 64 MiB */ 64 * 1_024 * 1_024,
 
@@ -337,6 +342,15 @@ impl CreateOptions {
             .expect("should exist")
             == [1];
 
+        let table_partition_prefix_len = match meta_keyspace
+            .get_kv_for_config(keyspace_id, "table_partition_prefix_len")?
+            .as_deref()
+        {
+            None => 0,
+            Some([value]) => *value,
+            Some(_) => return Err(crate::Error::Unrecoverable),
+        };
+
         let max_memtable_size = meta_keyspace
             .get_kv_for_config(keyspace_id, "max_memtable_size")?
             .expect("should exist");
@@ -365,6 +379,7 @@ impl CreateOptions {
             level_count: 7, // Levels are currently hard coded to 7
 
             manual_journal_persist,
+            table_partition_prefix_len,
 
             max_memtable_size,
 
@@ -381,6 +396,10 @@ impl CreateOptions {
         use crate::keyspace::config::EncodeConfig;
 
         let mut kvs = vec![
+            {
+                let key = encode_config_key(keyspace_id, "table_partition_prefix_len");
+                (key, [self.table_partition_prefix_len].into())
+            },
             {
                 let key = encode_config_key(keyspace_id, "compaction_strategy");
                 (key, self.compaction_strategy.get_name().into())
@@ -519,6 +538,16 @@ impl CreateOptions {
         }
 
         kvs
+    }
+
+    /// Keeps different fixed-length key prefixes in separate physical SSTs.
+    ///
+    /// Shorter keys use their entire key as the prefix. Zero disables it.
+    /// This creation option is persisted and ignored for existing keyspaces.
+    #[must_use]
+    pub fn table_partition_prefix_len(mut self, bytes: u8) -> Self {
+        self.table_partition_prefix_len = bytes;
+        self
     }
 
     /// Toggles key-value separation.
@@ -706,7 +735,7 @@ mod tests {
         );
         assert_eq!(c.kv_separation_opts, None);
 
-        c = c.with_kv_separation(KvSeparationOptions::default());
+        c = c.with_kv_separation(Some(KvSeparationOptions::default()));
         assert_eq!(
             c.kv_separation_opts.as_ref().unwrap().compression,
             CompressionType::None,
@@ -747,3 +776,9 @@ mod tests {
         assert_eq!(c.kv_separation_opts.as_ref().unwrap().compression, Lz4);
     }
 }
+
+#[cfg(test)]
+mod prefix_tests;
+
+#[cfg(test)]
+mod table_target_tests;

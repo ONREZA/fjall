@@ -5,6 +5,7 @@
 use crate::path::absolute_path;
 use lsm_tree::{Cache, CompressionType, DescriptorTable};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -52,6 +53,14 @@ pub struct Config {
     // pub(crate) journal_recovery_mode: RecoveryMode,
     //
     pub(crate) compaction_filter_factory_assigner: Option<CompactionFilterAssigner>,
+
+    pub(crate) bounded_l0: bool,
+
+    /// Startup-only physical writer policy overrides, keyed by exact keyspace name.
+    pub(crate) table_partition_prefixes: BTreeMap<String, u8>,
+
+    /// Startup-only SST target overrides; existing persisted options remain unchanged.
+    pub(crate) table_target_sizes: BTreeMap<String, u64>,
 }
 
 const DEFAULT_CPU_CORES: usize = 4;
@@ -68,6 +77,28 @@ fn get_open_file_limit() -> usize {
 }
 
 impl Config {
+    pub(crate) fn apply_keyspace_policies(
+        &self,
+        name: &str,
+        options: &mut crate::KeyspaceCreateOptions,
+    ) -> crate::Result<()> {
+        if let Some(&bytes) = self.table_partition_prefixes.get(name) {
+            options.table_partition_prefix_len = bytes;
+        }
+        if let Some(&bytes) = self.table_target_sizes.get(name) {
+            options.compaction_strategy = options
+                .compaction_strategy
+                .clone_with_table_target_size(bytes)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "compaction strategy does not support a table target override",
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
     /// Creates a new configuration
     pub fn new(path: &Path) -> Self {
         let queried_cores = std::thread::available_parallelism().map(usize::from);
@@ -95,6 +126,9 @@ impl Config {
             cache: Arc::new(Cache::with_capacity_bytes(/* 32 MiB */ 32 * 1_024 * 1_024)),
 
             compaction_filter_factory_assigner: None,
+            bounded_l0: false,
+            table_partition_prefixes: BTreeMap::new(),
+            table_target_sizes: BTreeMap::new(),
         }
     }
 }

@@ -104,6 +104,9 @@ pub mod drop;
 
 mod db;
 
+/// Ephemeral native journal and SST maintenance.
+pub mod maintenance;
+
 #[cfg(test)]
 mod db_test;
 
@@ -142,6 +145,9 @@ pub mod config {
         RestartIntervalPolicy,
     };
 }
+
+#[doc(hidden)]
+pub use lsm_tree::{SstIoReader, SstIoSnapshot, SstOutputSnapshot};
 
 pub use {
     batch::WriteBatch as OwnedWriteBatch,

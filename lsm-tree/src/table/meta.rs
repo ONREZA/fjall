@@ -44,6 +44,8 @@ pub struct ParsedMeta {
     pub(super) seqnos: (SeqNo, SeqNo),
     pub file_size: u64,
     pub item_count: u64,
+    /// Exact distinct user-key count from the sorted SST writer.
+    pub key_count: u64,
     pub tombstone_count: u64,
     pub weak_tombstone_count: u64,
     pub weak_tombstone_reclaimable: u64,
@@ -139,6 +141,7 @@ impl ParsedMeta {
 
         let id = read_u64!(block, b"table_id");
         let item_count = read_u64!(block, b"item_count");
+        let key_count = read_u64!(block, b"key_count");
         let tombstone_count = read_u64!(block, b"tombstone_count");
         let data_block_count = read_u64!(block, b"block_count#data");
         let index_block_count = read_u64!(block, b"block_count#index");
@@ -216,6 +219,7 @@ impl ParsedMeta {
             seqnos,
             file_size,
             item_count,
+            key_count,
             tombstone_count,
             weak_tombstone_count,
             weak_tombstone_reclaimable,

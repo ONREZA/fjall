@@ -226,6 +226,16 @@ pub struct Config {
     /// Filter construction policy
     pub filter_policy: FilterPolicy,
 
+    /// Nominal SST output size for flush, ingest and finite maintenance.
+    /// Same-key versions and block buffering can exceed this target.
+    pub table_target_size: u64,
+
+    /// Opt in to incremental L0 compaction on this open.
+    pub(crate) bounded_l0: bool,
+
+    /// Prefix bytes that must remain in separate SSTs; zero disables partitioning.
+    pub table_partition_prefix_len: u8,
+
     /// Compaction filter factory
     pub compaction_filter_factory: Option<Arc<dyn Factory>>,
 
@@ -289,6 +299,10 @@ impl Default for Config {
                 BloomConstructionPolicy::BitsPerKey(10.0),
             )),
 
+            bounded_l0: false,
+            table_partition_prefix_len: 0,
+            table_target_size: 64 * 1_024 * 1_024,
+
             compaction_filter_factory: None,
 
             expect_point_read_hits: false,
@@ -311,6 +325,35 @@ impl Config {
             visible_seqno,
             ..Default::default()
         }
+    }
+
+    /// Sets nominal SST output size. This does not change memtable sizing.
+    /// Ordinary compaction strategies must use the same target separately.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the target is zero.
+    #[must_use]
+    pub fn table_target_size(mut self, bytes: u64) -> Self {
+        assert!(bytes > 0, "table target size must be positive");
+        self.table_target_size = bytes;
+        self
+    }
+
+    /// Enables bounded selection of overlapping Leveled L0 fragments.
+    /// The default is the upstream whole-L0 policy.
+    #[must_use]
+    pub fn bounded_l0(mut self, enabled: bool) -> Self {
+        self.bounded_l0 = enabled;
+        self
+    }
+
+    /// Keeps different fixed-length key prefixes in separate physical SSTs.
+    /// Shorter keys use their entire key as the prefix. Zero disables it.
+    #[must_use]
+    pub fn table_partition_prefix_len(mut self, bytes: u8) -> Self {
+        self.table_partition_prefix_len = bytes;
+        self
     }
 
     /// Sets the global cache.

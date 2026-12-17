@@ -94,3 +94,36 @@ fn sync_compact_leveled() -> fjall::Result<()> {
 
     Ok(())
 }
+
+/// The incremental policy must apply on create and recovery without changing
+/// the persisted strategy or the behaviour of the next default open.
+#[test]
+fn incremental_l0_is_scoped_to_one_database_open() -> fjall::Result<()> {
+    for reopen in [false, true] {
+        let folder = tempfile::tempdir()?;
+        if reopen {
+            // Recover an empty tree so the destination is identical for both arms.
+            let _created = open(&folder)?;
+        }
+        {
+            let db = Database::builder(&folder)
+                .worker_threads_unchecked(0)
+                .bounded_l0(true)
+                .open()?;
+            let tree = db.keyspace("default", || {
+                KeyspaceCreateOptions::default().compaction_strategy(std::sync::Arc::new(
+                    fjall::compaction::Leveled::default().with_l0_threshold(2),
+                ))
+            })?;
+            write_rounds(&tree, 0..4)?;
+            tree.compact()?;
+            assert_eq!(3, tree.l0_table_count());
+            assert_round(&tree, 3)?;
+        }
+        let (_db, tree) = open(&folder)?;
+        tree.compact()?;
+        assert_eq!(0, tree.l0_table_count());
+        assert_round(&tree, 3)?;
+    }
+    Ok(())
+}

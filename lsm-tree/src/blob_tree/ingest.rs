@@ -238,6 +238,19 @@ impl<'a> BlobIngestion<'a> {
             })
             .collect::<crate::Result<Vec<_>>>()?;
 
+        let cuts = index.active_maintenance_cuts();
+        if let Err(error) =
+            crate::tree::maintenance_epoch::validate_table_cuts(&cuts, &created_tables)
+        {
+            for table in &created_tables {
+                table.mark_as_deleted(&index.reclaimer);
+            }
+            for blob in &blob_files {
+                blob.mark_as_deleted(&index.reclaimer);
+            }
+            return Err(error);
+        }
+
         // Upgrade the version with our ingested tables and blob files, using
         // the global_seqno we allocated earlier. This ensures the version,
         // tables, and blob files all share the same sequence number, which is

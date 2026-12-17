@@ -108,7 +108,8 @@ fn resolve_value_handle(
             Ok(None) => {
                 panic!(
                     "value handle ({:?} => {:?}) did not match any blob - this is a bug; version={}",
-                    item.key.user_key, vptr.vhandle,
+                    item.key.user_key,
+                    vptr.vhandle,
                     version.id(),
                 );
             }
@@ -270,22 +271,7 @@ impl AbstractTree for BlobTree {
     }
 
     fn clear(&self) -> crate::Result<()> {
-        let config = self.tree_config();
-        let mut versions = self.get_version_history_lock();
-
-        versions.upgrade_version(
-            &config.path,
-            |v| {
-                let mut copy = v.clone();
-                copy.active_memtable =
-                    Arc::new(Memtable::new(self.index.memtable_id_counter.next()));
-                copy.sealed_memtables = Arc::default();
-                copy.version = Version::new(v.version.id() + 1, self.tree_type());
-                Ok(copy)
-            },
-            &config.seqno,
-            &config.visible_seqno,
-        )
+        self.index.clear()
     }
 
     fn major_compact(&self, target_size: u64, seqno_threshold: SeqNo) -> crate::Result<()> {
@@ -375,16 +361,24 @@ impl AbstractTree for BlobTree {
         let index_partitioning = self.index.config.index_block_partitioning_policy.get(0);
         let filter_partitioning = self.index.config.filter_block_partitioning_policy.get(0);
 
-        log::debug!("Flushing memtable(s) and performing key-value separation, data_block_restart_interval={data_block_restart_interval}, index_block_restart_interval={index_block_restart_interval}, data_block_size={data_block_size}, data_block_compression={data_block_compression:?}, index_block_compression={index_block_compression:?}");
+        log::debug!(
+            "Flushing memtable(s) and performing key-value separation, data_block_restart_interval={data_block_restart_interval}, index_block_restart_interval={index_block_restart_interval}, data_block_size={data_block_size}, data_block_compression={data_block_compression:?}, index_block_compression={index_block_compression:?}"
+        );
         log::debug!("=> to table(s) in {}", table_folder.display());
         log::debug!("=> to blob file(s) at {}", self.blobs_folder.display());
 
         let mut table_writer = MultiWriter::new(
             table_folder.clone(),
             self.index.table_id_counter.clone(),
-            64 * 1_024 * 1_024,
+            self.index.config.table_target_size,
             0,
         )?
+        .table_partition_prefix_len(self.index.config.table_partition_prefix_len)
+        .split_at_cuts(self.index.active_maintenance_cuts())
+        .use_sst_io(
+            self.index.sst_io.clone(),
+            crate::tree::io_stats::SstIoKind::Flush,
+        )
         .use_data_block_restart_interval(data_block_restart_interval)
         .use_index_block_restart_interval(index_block_restart_interval)
         .use_data_block_compression(data_block_compression)
@@ -470,7 +464,7 @@ impl AbstractTree for BlobTree {
 
         let blob_files = blob_writer.finish()?;
 
-        let result = table_writer.finish()?;
+        let result = table_writer.finish_with_sizes()?;
 
         log::debug!("Flushed memtable(s) in {:?}", start.elapsed());
 
@@ -480,20 +474,23 @@ impl AbstractTree for BlobTree {
         // Load tables
         let tables = result
             .into_iter()
-            .map(|(table_id, checksum)| -> crate::Result<Table> {
-                Table::recover(
-                    table_folder.join(table_id.to_string()),
-                    checksum,
-                    0,
-                    self.index.id,
-                    self.index.config.cache.clone(),
-                    self.index.config.descriptor_table.clone(),
-                    pin_filter,
-                    pin_index,
-                    #[cfg(feature = "metrics")]
-                    self.index.metrics.clone(),
-                )
-            })
+            .map(
+                |(table_id, checksum, completed_bytes)| -> crate::Result<Table> {
+                    Table::recover(
+                        table_folder.join(table_id.to_string()),
+                        checksum,
+                        0,
+                        self.index.id,
+                        self.index.config.cache.clone(),
+                        self.index.config.descriptor_table.clone(),
+                        pin_filter,
+                        pin_index,
+                        #[cfg(feature = "metrics")]
+                        self.index.metrics.clone(),
+                    )
+                    .map(|table| table.with_completed_file_bytes(completed_bytes))
+                },
+            )
             .collect::<crate::Result<Vec<_>>>()?;
 
         Ok(Some((tables, Some(blob_files))))

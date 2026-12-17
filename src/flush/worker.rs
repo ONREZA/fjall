@@ -17,9 +17,17 @@ pub fn run(
 ) -> crate::Result<()> {
     log::debug!("Flushing keyspace {:?}", task.keyspace.name);
 
-    let gc_watermark = snapshot_tracker.get_seqno_safe_to_gc();
-
+    #[cfg(test)]
+    crate::flush::stale_gc_tests::before_lock(task.keyspace.path());
     let flush_lock = task.keyspace.tree.get_flush_lock();
+    // A queued task can outlive rotations whose watermark refresh is still pending.
+    // Refresh only if the cached fence is below the latest possible safe instant.
+    if snapshot_tracker.get_seqno_safe_to_gc() < snapshot_tracker.get().saturating_sub(1) {
+        snapshot_tracker.gc();
+    }
+    let gc_watermark = snapshot_tracker.get_seqno_safe_to_gc();
+    #[cfg(test)]
+    crate::flush::stale_gc_tests::after_sample(task.keyspace.path(), gc_watermark);
 
     match task
         .keyspace

@@ -56,6 +56,15 @@ impl WriteBatch {
         self.len() == 0
     }
 
+    /// Returns staged items without committing the batch.
+    ///
+    /// Returned items retain keyspace handles; callers must release those handles
+    /// before the database directory lease can be released.
+    #[must_use]
+    pub fn into_items(self) -> Vec<Item> {
+        self.data
+    }
+
     /// Sets the durability level.
     #[must_use]
     pub fn durability(mut self, mode: Option<PersistMode>) -> Self {
@@ -110,7 +119,11 @@ impl WriteBatch {
             return Err(crate::Error::Poisoned);
         }
 
-        let batch_seqno = self.db.supervisor.seqno.next();
+        let batch_seqno = self
+            .db
+            .supervisor
+            .snapshot_tracker
+            .begin_write(&self.db.supervisor.seqno);
 
         journal_writer
             .write_batch(self.data.iter(), self.data.len(), batch_seqno)

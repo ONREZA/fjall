@@ -21,13 +21,16 @@ use crate::{
     worker_pool::WorkerMessage,
     Database, Guard, Iter,
 };
-use lsm_tree::{AbstractTree, AnyTree, SeqNo, UserKey, UserValue};
+use lsm_tree::{AbstractTree, AnyTree, UserKey, UserValue};
 use options::CreateOptions;
 use std::{
     ops::RangeBounds,
     path::Path,
-    sync::{atomic::AtomicBool, Arc, MutexGuard},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, MutexGuard,
+    },
+    time::{Duration, Instant},
 };
 use write_delay::perform_write_stall;
 
@@ -42,6 +45,8 @@ pub fn apply_to_base_config(
 ) -> lsm_tree::Config {
     config
         // .level_count(our_config.level_count)
+        .table_partition_prefix_len(our_config.table_partition_prefix_len)
+        .table_target_size(our_config.compaction_strategy.table_target_size())
         .data_block_size_policy(our_config.data_block_size_policy.clone())
         .data_block_compression_policy(our_config.data_block_compression_policy.clone())
         .index_block_compression_policy(our_config.index_block_compression_policy.clone())
@@ -73,6 +78,9 @@ pub struct KeyspaceInner {
 
     /// If `true`, the keyspace is marked as deleted
     pub(crate) is_deleted: AtomicBool,
+
+    /// Invalidates in-memory flush horizons when the keyspace is cleared.
+    pub(crate) clear_generation: std::sync::atomic::AtomicU64,
 
     /// If `true`, fsync failed during persisting, see `Error::Poisoned`
     pub(crate) is_poisoned: PoisonSignal,
@@ -193,6 +201,22 @@ impl Keyspace {
         self.id
     }
 
+    /// Counter-only readback without retaining this keyspace or its database.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn native_sst_io_reader(&self) -> lsm_tree::SstIoReader {
+        self.tree.native_sst_io_reader()
+    }
+
+    /// Non-atomic completed physical SST output since this keyspace was opened.
+    /// Excludes journals, manifests, direct ingestion, blob files, allocation
+    /// overhead and partial failures.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn native_sst_io(&self) -> lsm_tree::SstIoSnapshot {
+        self.tree.native_sst_io()
+    }
+
     /// Returns the keyspace's name.
     ///
     /// # Examples
@@ -242,7 +266,10 @@ impl Keyspace {
             return Err(crate::Error::Poisoned);
         }
 
-        let seqno = self.supervisor.seqno.next();
+        let seqno = self
+            .supervisor
+            .snapshot_tracker
+            .begin_write(&self.supervisor.seqno);
 
         journal_writer
             .write_clear(self.id, seqno)
@@ -265,6 +292,8 @@ impl Keyspace {
         self.tree.clear().inspect_err(|_| {
             self.is_poisoned.poison();
         })?;
+
+        self.clear_generation.fetch_add(1, Ordering::Release);
 
         self.supervisor.snapshot_tracker.publish(seqno);
 
@@ -316,6 +345,7 @@ impl Keyspace {
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
             is_deleted: AtomicBool::default(),
+            clear_generation: std::sync::atomic::AtomicU64::default(),
             is_poisoned: db.is_poisoned.clone(),
             lock_file: db.lock_file.clone(),
             stats: db.stats.clone(),
@@ -327,8 +357,9 @@ impl Keyspace {
         keyspace_id: InternalKeyspaceId,
         db: &Database,
         name: KeyspaceKey,
-        config: CreateOptions,
+        mut config: CreateOptions,
     ) -> crate::Result<Self> {
+        db.config.apply_keyspace_policies(&name, &mut config)?;
         log::debug!("Creating keyspace {name:?}->{keyspace_id}");
 
         let base_folder = db
@@ -344,6 +375,7 @@ impl Keyspace {
             db.supervisor.seqno.clone(),
             db.supervisor.snapshot_tracker.get_ref(),
         )
+        .bounded_l0(db.config.bounded_l0)
         .use_descriptor_table(db.config.descriptor_table.clone())
         .use_cache(db.config.cache.clone());
 
@@ -358,6 +390,7 @@ impl Keyspace {
             config,
             tree,
             is_deleted: AtomicBool::default(),
+            clear_generation: std::sync::atomic::AtomicU64::default(),
             is_poisoned: db.is_poisoned.clone(),
             stats: db.stats.clone(),
             lock_file: db.lock_file.clone(),
@@ -372,7 +405,7 @@ impl Keyspace {
     #[cfg(feature = "metrics")]
     #[doc(hidden)]
     pub fn metrics(&self) -> &lsm_tree::Metrics {
-        &**self.tree.metrics()
+        self.tree.metrics()
     }
 
     /// Returns the underlying LSM-tree's path.
@@ -448,7 +481,7 @@ impl Keyspace {
     /// ```
     pub fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&self, range: R) -> Iter {
         let nonce = self.supervisor.snapshot_tracker.open();
-        let iter = self.tree.range(range, SeqNo::MAX, None);
+        let iter = self.tree.range(range, nonce.instant, None);
         crate::iter::Iter::new(nonce, iter)
     }
 
@@ -473,7 +506,7 @@ impl Keyspace {
     /// ```
     pub fn prefix<K: AsRef<[u8]>>(&self, prefix: K) -> Iter {
         let nonce = self.supervisor.snapshot_tracker.open();
-        let iter = self.tree.prefix(prefix, SeqNo::MAX, None);
+        let iter = self.tree.prefix(prefix, nonce.instant, None);
         crate::iter::Iter::new(nonce, iter)
     }
 
@@ -576,7 +609,8 @@ impl Keyspace {
     ///
     /// Will return `Err` if an IO error occurs.
     pub fn is_empty(&self) -> crate::Result<bool> {
-        self.tree.is_empty(SeqNo::MAX, None).map_err(Into::into)
+        let nonce = self.supervisor.snapshot_tracker.open();
+        self.tree.is_empty(nonce.instant, None).map_err(Into::into)
     }
 
     /// Returns `true` if the keyspace contains the specified key.
@@ -601,7 +635,10 @@ impl Keyspace {
     ///
     /// Will return `Err` if an IO error occurs.
     pub fn contains_key<K: AsRef<[u8]>>(&self, key: K) -> crate::Result<bool> {
-        self.tree.contains_key(key, SeqNo::MAX).map_err(Into::into)
+        let nonce = self.supervisor.snapshot_tracker.open();
+        self.tree
+            .contains_key(key, nonce.instant)
+            .map_err(Into::into)
     }
 
     /// Retrieves an item from the keyspace.
@@ -626,7 +663,8 @@ impl Keyspace {
     ///
     /// Will return `Err` if an IO error occurs.
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> crate::Result<Option<lsm_tree::UserValue>> {
-        Ok(self.tree.get(key, SeqNo::MAX)?)
+        let nonce = self.supervisor.snapshot_tracker.open();
+        Ok(self.tree.get(key, nonce.instant)?)
     }
 
     /// Retrieves the size of an item from the keyspace.
@@ -651,7 +689,8 @@ impl Keyspace {
     ///
     /// Will return `Err` if an IO error occurs.
     pub fn size_of<K: AsRef<[u8]>>(&self, key: K) -> crate::Result<Option<u32>> {
-        Ok(self.tree.size_of(key, SeqNo::MAX)?)
+        let nonce = self.supervisor.snapshot_tracker.open();
+        Ok(self.tree.size_of(key, nonce.instant)?)
     }
 
     /// Returns the first key-value pair in the keyspace.
@@ -675,7 +714,8 @@ impl Keyspace {
     /// # Ok::<(), fjall::Error>(())
     /// ```
     pub fn first_key_value(&self) -> Option<Guard> {
-        self.tree.first_key_value(SeqNo::MAX, None).map(Guard)
+        let nonce = self.supervisor.snapshot_tracker.open();
+        self.tree.first_key_value(nonce.instant, None).map(Guard)
     }
 
     /// Returns the last key-value pair in the keyspace.
@@ -699,7 +739,8 @@ impl Keyspace {
     /// # Ok::<(), fjall::Error>(())
     /// ```
     pub fn last_key_value(&self) -> Option<Guard> {
-        self.tree.last_key_value(SeqNo::MAX, None).map(Guard)
+        let nonce = self.supervisor.snapshot_tracker.open();
+        self.tree.last_key_value(nonce.instant, None).map(Guard)
     }
 
     /// Returns `true` if the underlying LSM-tree is key-value-separated.
@@ -711,14 +752,7 @@ impl Keyspace {
     // NOTE: Used in tests
     #[doc(hidden)]
     pub fn rotate_memtable_and_wait(&self) -> crate::Result<()> {
-        if self.rotate_memtable()? {
-            self.supervisor.flush_manager.wait_for_empty();
-
-            while self.tree.sealed_memtable_count() > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        Ok(())
+        self.capture_flush_horizon()?.wait()
     }
 
     /// Synchronously flushes all sealed memtables into a table,
@@ -745,12 +779,10 @@ impl Keyspace {
         journal_writer: &mut MutexGuard<'_, crate::journal::writer::Writer>,
         rotate: bool,
     ) -> crate::Result<()> {
+        self.sync_before_seal(journal_writer)?;
         if rotate {
             self.tree.rotate_memtable();
         }
-
-        // NOTE: Same as the flush worker, see https://github.com/fjall-rs/fjall/issues/329
-        journal_writer.persist(crate::PersistMode::SyncAll)?;
 
         crate::flush::worker::run(
             &FlushTask {
@@ -779,30 +811,52 @@ impl Keyspace {
         self.inner_rotate_memtable(journal_writer, active_memtable_id)
     }
 
+    // A worker or horizon may flush *all* sealed memtables, including ones
+    // rotated after it started. Fence the entire cross-keyspace journal batch
+    // before exposing a new seal, not when the flusher dequeues a task (#329).
+    pub(crate) fn sync_before_seal(
+        &self,
+        writer: &mut crate::journal::writer::Writer,
+    ) -> crate::Result<()> {
+        if self.is_poisoned.is_poisoned() {
+            return Err(crate::Error::Poisoned);
+        }
+        writer
+            .persist(crate::PersistMode::SyncAll)
+            .inspect_err(|_| self.is_poisoned.poison())?;
+        Ok(())
+    }
+
     pub(crate) fn inner_rotate_memtable(
         &self,
-        journal_writer: MutexGuard<'_, crate::journal::writer::Writer>,
+        mut journal_writer: MutexGuard<'_, crate::journal::writer::Writer>,
         memtable_id: lsm_tree::MemtableId,
     ) -> crate::Result<bool> {
         log::debug!("Rotating keyspace {:?}", self.name);
 
-        if self.tree.active_memtable().id() != memtable_id {
+        let active = self.tree.active_memtable();
+        if active.id() != memtable_id || active.is_empty() {
             return Ok(false);
         }
 
-        // Rotate memtable
+        drop(active);
+        self.sync_before_seal(&mut journal_writer)?;
         let Some(_) = self.tree.rotate_memtable() else {
             log::debug!("Got no sealed memtable, someone beat us to it");
             return Ok(false);
         };
 
         drop(journal_writer);
+        #[cfg(test)]
+        crate::flush::stale_gc_tests::before_gc(self.path());
 
         self.supervisor.flush_manager.enqueue(Arc::new(FlushTask {
             keyspace: self.clone(),
         }));
 
         self.worker_messager.send(WorkerMessage::Flush).ok();
+        #[cfg(test)]
+        crate::flush::stale_gc_tests::after_enqueue(self.path());
 
         {
             // NOTE: If the difference between watermark is too large, and
@@ -842,7 +896,20 @@ impl Keyspace {
     }
 
     fn check_write_halt(&self) {
+        let mut next_attempt = Instant::now();
         while self.tree.l0_run_count() >= 30 {
+            if Instant::now() >= next_attempt {
+                // A worker may finish the last queued pass at the write-halt
+                // threshold without lowering L0. Keep one compaction pending.
+                if self.worker_messager.is_empty()
+                    && self.stats.active_compaction_count.load(Ordering::Relaxed) == 0
+                {
+                    self.worker_messager
+                        .try_send(WorkerMessage::Compact(self.clone()))
+                        .ok();
+                }
+                next_attempt = Instant::now() + Duration::from_millis(250);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -939,12 +1006,9 @@ impl Keyspace {
     #[doc(hidden)]
     pub fn major_compact(&self) -> crate::Result<()> {
         self.tree.major_compact(
-            64_000_000,
+            self.config.compaction_strategy.table_target_size(),
             self.supervisor.snapshot_tracker.get_seqno_safe_to_gc(),
         )?;
-
-        // TODO: 3.0.0 ----^
-        // compaction strategy needs a method: strategy.table_target_size()
 
         Ok(())
     }
@@ -995,7 +1059,10 @@ impl Keyspace {
             return Err(crate::Error::Poisoned);
         }
 
-        let seqno = self.supervisor.seqno.next();
+        let seqno = self
+            .supervisor
+            .snapshot_tracker
+            .begin_write(&self.supervisor.seqno);
 
         journal_writer
             .write_raw(self.id, &key, &value, lsm_tree::ValueType::Value, seqno)
@@ -1069,7 +1136,10 @@ impl Keyspace {
             return Err(crate::Error::Poisoned);
         }
 
-        let seqno = self.supervisor.seqno.next();
+        let seqno = self
+            .supervisor
+            .snapshot_tracker
+            .begin_write(&self.supervisor.seqno);
 
         journal_writer
             .write_raw(self.id, &key, &[], lsm_tree::ValueType::Tombstone, seqno)
@@ -1155,7 +1225,10 @@ impl Keyspace {
             return Err(crate::Error::Poisoned);
         }
 
-        let seqno = self.supervisor.seqno.next();
+        let seqno = self
+            .supervisor
+            .snapshot_tracker
+            .begin_write(&self.supervisor.seqno);
 
         journal_writer
             .write_raw(

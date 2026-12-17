@@ -50,6 +50,9 @@ pub struct TreeInner {
 
     pub(crate) compaction_state: Arc<Mutex<CompactionState>>,
 
+    /// Tracks physical deletion through unlink and directory durability.
+    pub(crate) reclaimer: Arc<crate::reclaim::Reclaimer>,
+
     /// Tree configuration
     pub config: Arc<Config>,
 
@@ -65,6 +68,11 @@ pub struct TreeInner {
 
     /// Serializes flush operations.
     pub(crate) flush_lock: Mutex<()>,
+
+    /// Ephemeral cut policy for a finite maintenance epoch.
+    pub(crate) maintenance_cuts: Mutex<super::maintenance_epoch::CutPolicyState>,
+
+    pub(crate) sst_io: Arc<super::io_stats::SstIoCounters>,
 
     #[doc(hidden)]
     #[cfg(feature = "metrics")]
@@ -93,7 +101,10 @@ impl TreeInner {
             stop_signal: StopSignal::default(),
             major_compaction_lock: RwLock::default(),
             flush_lock: Mutex::default(),
+            maintenance_cuts: Mutex::default(),
+            sst_io: Arc::default(),
             compaction_state: Arc::new(Mutex::new(CompactionState::default())),
+            reclaimer: Arc::default(),
 
             #[cfg(feature = "metrics")]
             metrics: Metrics::default().into(),

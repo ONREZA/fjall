@@ -77,7 +77,10 @@ pub(super) fn prepare_table_writer(
         opts.table_id_generator.clone(),
         payload.target_size,
         payload.dest_level,
-    )?;
+    )?
+    .table_partition_prefix_len(opts.config.table_partition_prefix_len)
+    .split_at_cuts(opts.maintenance_cuts.clone())
+    .use_sst_io(opts.sst_io.clone(), opts.sst_io_kind);
 
     if index_partitioning {
         table_writer = table_writer.use_partitioned_index();
@@ -129,7 +132,7 @@ pub(super) trait CompactionFlavour {
         dst_lvl: usize,
         blob_frag_map: FragmentationMap,
         extra_blob_files: Vec<BlobFile>,
-    ) -> crate::Result<()>;
+    ) -> crate::Result<u64>;
 }
 
 /// Compaction worker that will relocate blobs that sit in blob files that are being rewritten
@@ -263,7 +266,7 @@ impl CompactionFlavour for RelocatingCompaction {
         dst_lvl: usize,
         blob_frag_map_diff: FragmentationMap,
         extra_blob_files: Vec<BlobFile>,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<u64> {
         log::debug!(
             "Relocating compaction done in {:?}",
             self.inner.start.elapsed(),
@@ -272,6 +275,11 @@ impl CompactionFlavour for RelocatingCompaction {
         let table_ids_to_delete = std::mem::take(&mut self.inner.tables_to_rewrite);
 
         let created_tables = self.inner.consume_writer(opts, dst_lvl)?;
+        let output_bytes = if opts.commit_report.is_some() {
+            created_tables.iter().map(Table::physical_file_size).sum()
+        } else {
+            0
+        };
         let mut created_blob_files = self.blob_writer.finish()?;
         created_blob_files.extend(extra_blob_files);
 
@@ -304,7 +312,7 @@ impl CompactionFlavour for RelocatingCompaction {
                         .iter()
                         .map(BlobFile::id)
                         .collect::<HashSet<_>>(),
-                );
+                )?;
 
                 Ok(copy)
             },
@@ -312,18 +320,20 @@ impl CompactionFlavour for RelocatingCompaction {
             &opts.visible_seqno,
         )?;
 
+        opts.sst_io.installed(opts.sst_io_kind, &created_tables);
+
         // NOTE: If the application were to crash >here< it's fine
         // The tables/blob files are not referenced anymore, and will be
         // cleaned up upon recovery
         for table in table_ids_to_delete {
-            table.mark_as_deleted();
+            table.mark_as_deleted(&opts.reclaimer);
         }
 
         for blob_file in blob_files_to_drop {
-            blob_file.mark_as_deleted();
+            blob_file.mark_as_deleted(&opts.reclaimer);
         }
 
-        Ok(())
+        Ok(output_bytes)
     }
 }
 
@@ -350,22 +360,25 @@ impl StandardCompaction {
         let pin_index = opts.config.index_block_pinning_policy.get(dst_lvl);
 
         self.table_writer
-            .finish()?
+            .finish_with_sizes()?
             .into_iter()
-            .map(|(table_id, checksum)| -> crate::Result<Table> {
-                Table::recover(
-                    table_base_folder.join(table_id.to_string()),
-                    checksum,
-                    0,
-                    opts.tree_id,
-                    opts.config.cache.clone(),
-                    opts.config.descriptor_table.clone(),
-                    pin_filter,
-                    pin_index,
-                    #[cfg(feature = "metrics")]
-                    opts.metrics.clone(),
-                )
-            })
+            .map(
+                |(table_id, checksum, completed_bytes)| -> crate::Result<Table> {
+                    Table::recover(
+                        table_base_folder.join(table_id.to_string()),
+                        checksum,
+                        0,
+                        opts.tree_id,
+                        opts.config.cache.clone(),
+                        opts.config.descriptor_table.clone(),
+                        pin_filter,
+                        pin_index,
+                        #[cfg(feature = "metrics")]
+                        opts.metrics.clone(),
+                    )
+                    .map(|table| table.with_completed_file_bytes(completed_bytes))
+                },
+            )
             .collect::<crate::Result<Vec<_>>>()
     }
 }
@@ -398,12 +411,17 @@ impl CompactionFlavour for StandardCompaction {
         dst_lvl: usize,
         blob_frag_map: FragmentationMap,
         extra_blob_files: Vec<BlobFile>,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<u64> {
         log::debug!("Compaction done in {:?}", self.start.elapsed());
 
         let table_ids_to_delete = std::mem::take(&mut self.tables_to_rewrite);
 
         let created_tables = self.consume_writer(opts, dst_lvl)?;
+        let output_bytes = if opts.commit_report.is_some() {
+            created_tables.iter().map(Table::physical_file_size).sum()
+        } else {
+            0
+        };
 
         let mut blob_files_to_drop = Vec::default();
 
@@ -434,7 +452,7 @@ impl CompactionFlavour for StandardCompaction {
                         .iter()
                         .map(BlobFile::id)
                         .collect::<HashSet<_>>(),
-                );
+                )?;
 
                 Ok(copy)
             },
@@ -442,18 +460,20 @@ impl CompactionFlavour for StandardCompaction {
             &opts.visible_seqno,
         )?;
 
+        opts.sst_io.installed(opts.sst_io_kind, &created_tables);
+
         // NOTE: If the application were to crash >here< it's fine
         // The tables are not referenced anymore, and will be
         // cleaned up upon recovery
         for table in table_ids_to_delete {
-            table.mark_as_deleted();
+            table.mark_as_deleted(&opts.reclaimer);
         }
 
         for blob_file in blob_files_to_drop {
-            blob_file.mark_as_deleted();
+            blob_file.mark_as_deleted(&opts.reclaimer);
         }
 
-        Ok(())
+        Ok(output_bytes)
     }
 }
 

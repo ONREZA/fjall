@@ -4,7 +4,19 @@
 
 pub mod ingest;
 pub mod inner;
+pub mod io_stats;
+pub(crate) mod maintenance_epoch;
+#[cfg(test)]
+mod maintenance_prefix_tests;
+mod partition;
+mod reclamation;
 pub mod sealed;
+mod version_gc;
+
+pub use maintenance_epoch::{MaintenanceEpoch, MaintenanceStep};
+pub use partition::{PartitionOutcome, PartitionReceipt};
+pub use reclamation::{ReclamationHorizon, ReclamationProgress};
+pub use version_gc::{VersionGcHorizon, VersionGcProgress};
 
 use crate::{
     compaction::{drop_range::OwnedBounds, state::CompactionState, CompactionStrategy},
@@ -264,6 +276,10 @@ impl AbstractTree for Tree {
     fn clear(&self) -> crate::Result<()> {
         let config = self.tree_config();
         let mut versions = self.get_version_history_lock();
+        self.maintenance_cuts
+            .lock()
+            .expect("lock is poisoned")
+            .invalidate();
 
         versions.upgrade_version(
             &config.path,
@@ -371,9 +387,12 @@ impl AbstractTree for Tree {
         let mut table_writer = MultiWriter::new(
             folder.clone(),
             self.table_id_counter.clone(),
-            64 * 1_024 * 1_024,
+            self.config.table_target_size,
             0,
         )?
+        .table_partition_prefix_len(self.config.table_partition_prefix_len)
+        .split_at_cuts(self.active_maintenance_cuts())
+        .use_sst_io(self.sst_io.clone(), io_stats::SstIoKind::Flush)
         .use_data_block_restart_interval(data_block_restart_interval)
         .use_index_block_restart_interval(index_block_restart_interval)
         .use_data_block_compression(data_block_compression)
@@ -401,7 +420,7 @@ impl AbstractTree for Tree {
             table_writer.write(item?)?;
         }
 
-        let result = table_writer.finish()?;
+        let result = table_writer.finish_with_sizes()?;
 
         log::debug!("Flushed memtable(s) in {:?}", start.elapsed());
 
@@ -411,20 +430,23 @@ impl AbstractTree for Tree {
         // Load tables
         let tables = result
             .into_iter()
-            .map(|(table_id, checksum)| -> crate::Result<Table> {
-                Table::recover(
-                    folder.join(table_id.to_string()),
-                    checksum,
-                    0,
-                    self.id,
-                    self.config.cache.clone(),
-                    self.config.descriptor_table.clone(),
-                    pin_filter,
-                    pin_index,
-                    #[cfg(feature = "metrics")]
-                    self.metrics.clone(),
-                )
-            })
+            .map(
+                |(table_id, checksum, completed_bytes)| -> crate::Result<Table> {
+                    Table::recover(
+                        folder.join(table_id.to_string()),
+                        checksum,
+                        0,
+                        self.id,
+                        self.config.cache.clone(),
+                        self.config.descriptor_table.clone(),
+                        pin_filter,
+                        pin_index,
+                        #[cfg(feature = "metrics")]
+                        self.metrics.clone(),
+                    )
+                    .map(|table| table.with_completed_file_bytes(completed_bytes))
+                },
+            )
             .collect::<crate::Result<Vec<_>>>()?;
 
         Ok(Some((tables, None)))
@@ -456,7 +478,9 @@ impl AbstractTree for Tree {
             .iter()
             .any(|id| !version_lock.latest_version().sealed_memtables.contains(id))
         {
-            log::debug!("Not registering tables because flush task processed some sealed memtables which do not exist (anymore)");
+            log::debug!(
+                "Not registering tables because flush task processed some sealed memtables which do not exist (anymore)"
+            );
             return Ok(());
         }
 
@@ -481,6 +505,8 @@ impl AbstractTree for Tree {
             &self.config.seqno,
             &self.config.visible_seqno,
         )?;
+
+        self.sst_io.installed(io_stats::SstIoKind::Flush, tables);
 
         if let Err(e) = version_lock.maintenance(&self.config.path, gc_watermark) {
             log::warn!("Version GC failed: {e:?}");
@@ -674,6 +700,61 @@ impl AbstractTree for Tree {
 }
 
 impl Tree {
+    /// Counter-only readback without extending this tree's lifetime.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn native_sst_io_reader(&self) -> crate::SstIoReader {
+        crate::SstIoReader::new(self.sst_io.clone())
+    }
+
+    /// Completed physical SST output since this tree was opened.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn native_sst_io(&self) -> crate::SstIoSnapshot {
+        self.sst_io.snapshot()
+    }
+
+    /// Retires a bounded number of obsolete manifests without a compaction.
+    pub fn collect_obsolete_versions(
+        &self,
+        oldest_snapshot_instant: SeqNo,
+        limit: usize,
+    ) -> crate::Result<(usize, usize, bool)> {
+        #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
+        let mut history = self.version_history.write().expect("lock is poisoned");
+        let (retired, more_eligible) =
+            history.maintenance_bounded(&self.config.path, oldest_snapshot_instant, limit)?;
+        let remaining = history.free_list_len();
+        Ok((retired, remaining, remaining > 0 && !more_eligible))
+    }
+
+    /// Runs one ephemeral compaction and reports this call's manifest commit.
+    /// A native decline or `DoNothing` returns `(false, 0)`.
+    pub fn compact_with_report(
+        &self,
+        strategy: Arc<dyn CompactionStrategy>,
+        mvcc_gc_watermark: SeqNo,
+    ) -> crate::Result<(bool, u64)> {
+        use crate::compaction::worker::{do_compaction, CommitReport, Options};
+
+        #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
+        let _lock = self
+            .0
+            .major_compaction_lock
+            .read()
+            .expect("lock is poisoned");
+
+        let report = Arc::new(CommitReport::default());
+        let mut opts = Options::from_tree(self, strategy);
+        opts.mvcc_gc_watermark = mvcc_gc_watermark;
+        opts.commit_report = Some(report.clone());
+        let result = do_compaction(&opts);
+        if self.reclaimer.collect_ready(32).is_err() {
+            log::warn!("Ordinary compaction file cleanup deferred for retry");
+        }
+        result?;
+        Ok(report.result())
+    }
     #[doc(hidden)]
     pub fn create_internal_range<'a, K: AsRef<[u8]> + 'a, R: RangeBounds<K> + 'a>(
         version: SuperVersion,
@@ -821,7 +902,9 @@ impl Tree {
 
         // Check for old version
         if config.path.join("version").try_exists()? {
-            log::error!("It looks like you are trying to open a V1 database - the database needs a manual migration, however a migration tool is not provided, as V1 is extremely outdated.");
+            log::error!(
+                "It looks like you are trying to open a V1 database - the database needs a manual migration, however a migration tool is not provided, as V1 is extremely outdated."
+            );
             return Err(crate::Error::InvalidVersion(FormatVersion::V1.into()));
         }
 
@@ -857,7 +940,11 @@ impl Tree {
         let mut opts = Options::from_tree(self, strategy);
         opts.mvcc_gc_watermark = mvcc_gc_watermark;
 
-        do_compaction(&opts)?;
+        let result = do_compaction(&opts);
+        if self.reclaimer.collect_ready(32).is_err() {
+            log::warn!("Ordinary compaction file cleanup deferred for retry");
+        }
+        result?;
 
         log::debug!("Compaction run over");
 
@@ -997,7 +1084,10 @@ impl Tree {
             config: Arc::new(config),
             major_compaction_lock: RwLock::default(),
             flush_lock: Mutex::default(),
+            maintenance_cuts: Mutex::default(),
+            sst_io: Arc::default(),
             compaction_state: Arc::new(Mutex::new(CompactionState::default())),
+            reclaimer: Arc::default(),
 
             #[cfg(feature = "metrics")]
             metrics,

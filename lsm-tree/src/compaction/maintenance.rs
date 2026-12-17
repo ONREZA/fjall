@@ -2,178 +2,215 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::{Choice, CompactionStrategy};
-use crate::{config::Config, level_manifest::LevelManifest, segment::Segment, HashSet, SegmentId};
+//! One-shot, ephemeral idle compaction selection.
 
-const L0_SEGMENT_CAP: usize = 20;
+use super::{Choice, CompactionStrategy, Input, Leveled};
+use crate::{
+    compaction::state::CompactionState, config::Config, table::Table, version::Version, HashSet,
+};
+use std::sync::Mutex;
 
-/// Maintenance compactor
-///
-/// This is a hidden compaction strategy that may be called by other strategies.
-///
-/// It cleans up L0 if it grows too large.
-#[derive(Default)]
-pub struct Strategy;
+/// Resume point for a sweep over disjoint levels. The key is deliberately
+/// omitted from `Debug`, since it may contain application data.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct Cursor {
+    level: u8,
+    after_key: Option<Vec<u8>>,
+}
 
-/// Choose a run of segments that has the least file size sum.
-///
-/// This minimizes the compaction time (+ write amp) for a set of segments we
-/// want to partially compact.
-pub fn choose_least_effort_compaction(segments: &[Segment], n: usize) -> HashSet<SegmentId> {
-    let num_segments = segments.len();
+impl std::fmt::Debug for Cursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cursor")
+            .field("level", &self.level)
+            .field("has_key", &self.after_key.is_some())
+            .finish()
+    }
+}
 
-    // Ensure that n is not greater than the number of segments
-    assert!(
-        n <= num_segments,
-        "N must be less than or equal to the number of segments"
-    );
+/// Physical action selected by the native compaction strategy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// Rewrites table data through the native merge stream.
+    Merge,
+    /// Changes only table placement in the manifest.
+    Move,
+    /// Removes tables from the manifest.
+    Drop,
+}
 
-    let windows = segments.windows(n);
+/// Selection made while the native manifest and compaction state were locked.
+#[derive(Clone, Debug)]
+pub struct Selection {
+    /// Cursor planned by the strategy for a committed choice.
+    pub next: Option<Cursor>,
+    /// Whether the manifest sweep exhausted its candidates.
+    pub done: bool,
+    /// Selected input SST bytes.
+    pub input_bytes: u64,
+    /// Selected physical operation, if any.
+    pub kind: Option<Kind>,
+}
 
-    let window = windows
-        .min_by_key(|window| window.iter().map(|s| s.file_size()).sum::<u64>())
-        .expect("should have at least one window");
+impl Selection {
+    fn idle(cursor: Option<Cursor>, done: bool) -> Self {
+        Self {
+            next: cursor,
+            done,
+            input_bytes: 0,
+            kind: None,
+        }
+    }
+}
 
-    window.iter().map(Segment::id).collect()
+/// Ephemeral strategy; it is never written to keyspace options or manifests.
+pub struct Strategy {
+    cursor: Option<Cursor>,
+    selection: Mutex<Option<Selection>>,
+}
+
+impl Strategy {
+    /// Builds a one-shot selector from a prior sweep cursor.
+    pub fn new(cursor: Option<Cursor>) -> Self {
+        Self {
+            cursor,
+            selection: Mutex::new(None),
+        }
+    }
+
+    /// Returns the choice made under native manifest and compaction locks.
+    pub fn selection(&self) -> Selection {
+        self.selection
+            .lock()
+            .expect("lock is poisoned")
+            .clone()
+            .unwrap_or_else(|| Selection::idle(self.cursor.clone(), false))
+    }
+
+    fn record(&self, version: &Version, choice: &Choice, next: Option<Cursor>, done: bool) {
+        let (ids, kind) = match choice {
+            Choice::Merge(input) => (Some(&input.table_ids), Some(Kind::Merge)),
+            Choice::Move(input) => (Some(&input.table_ids), Some(Kind::Move)),
+            Choice::Drop(ids) => (Some(ids), Some(Kind::Drop)),
+            Choice::DoNothing => (None, None),
+        };
+        let input_bytes = ids.map_or(0, |ids| {
+            ids.iter()
+                .filter_map(|id| version.get_table(*id))
+                .map(Table::physical_file_size)
+                .sum()
+        });
+        *self.selection.lock().expect("lock is poisoned") = Some(Selection {
+            next,
+            done,
+            input_bytes,
+            kind,
+        });
+    }
+
+    fn choose_fallback(
+        &self,
+        version: &Version,
+        config: &Config,
+        state: &CompactionState,
+    ) -> (Choice, Option<Cursor>, bool) {
+        let last = usize::from(config.level_count - 1);
+        let start = self
+            .cursor
+            .as_ref()
+            .map_or(1, |cursor| usize::from(cursor.level).max(1));
+        for level_index in start..=last {
+            let Some(level) = version.level(level_index) else {
+                break;
+            };
+            if level.is_empty() {
+                continue;
+            }
+            // Leveled runs above L0 must be disjoint. A layout we cannot prove
+            // disjoint is retried by native Leveled, never rewritten ad hoc.
+            if !level.is_disjoint() {
+                return (Choice::DoNothing, self.cursor.clone(), false);
+            }
+            let Some(run) = level.first_run() else {
+                continue;
+            };
+            for source in run.iter() {
+                if self.cursor.as_ref().is_some_and(|cursor| {
+                    usize::from(cursor.level) == level_index
+                        && cursor.after_key.as_ref().is_some_and(|key| {
+                            source.metadata.key_range.max().as_ref() <= key.as_slice()
+                        })
+                }) {
+                    continue;
+                }
+                let mut ids: HashSet<_> = [source.id()].into_iter().collect();
+                let mut has_overlap = false;
+                if level_index < last {
+                    let Some(next_level) = version.level(level_index + 1) else {
+                        break;
+                    };
+                    if !next_level.is_empty() {
+                        if !next_level.is_disjoint() {
+                            return (Choice::DoNothing, self.cursor.clone(), false);
+                        }
+                        if let Some(next_run) = next_level.first_run() {
+                            let overlaps = next_run.get_overlapping(&source.metadata.key_range);
+                            has_overlap = !overlaps.is_empty();
+                            ids.extend(overlaps.iter().map(Table::id));
+                        }
+                    }
+                }
+                if state.hidden_set().is_blocked(ids.iter().copied()) {
+                    return (Choice::DoNothing, self.cursor.clone(), false);
+                }
+                let next = Some(Cursor {
+                    level: level_index as u8,
+                    after_key: Some(source.metadata.key_range.max().as_ref().to_vec()),
+                });
+                let dest = if level_index < last {
+                    level_index + 1
+                } else {
+                    last
+                };
+                let input = Input {
+                    table_ids: ids,
+                    dest_level: dest as u8,
+                    canonical_level: dest as u8,
+                    target_size: config.table_target_size,
+                };
+                let choice = if level_index < last && !has_overlap {
+                    Choice::Move(input)
+                } else {
+                    Choice::Merge(input)
+                };
+                return (choice, next, false);
+            }
+        }
+        (Choice::DoNothing, None, true)
+    }
 }
 
 impl CompactionStrategy for Strategy {
     fn get_name(&self) -> &'static str {
-        "MaintenanceStrategy"
+        "EphemeralIdleMaintenance"
     }
 
-    fn choose(&self, levels: &LevelManifest, _: &Config) -> Choice {
-        todo!()
-    }
-}
-/*
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        cache::Cache,
-        compaction::{Choice, CompactionStrategy},
-        config::Config,
-        descriptor_table::FileDescriptorTable,
-        file::LEVELS_MANIFEST_FILE,
-        level_manifest::LevelManifest,
-        segment::{
-            block::offset::BlockOffset,
-            block_index::{two_level_index::TwoLevelBlockIndex, BlockIndexImpl},
-            file_offsets::FileOffsets,
-            meta::Metadata,
-            SegmentInner,
-        },
-        super_segment::Segment,
-        KeyRange,
-    };
-    use std::sync::{atomic::AtomicBool, Arc};
-    use test_log::test;
-
-    #[allow(clippy::expect_used)]
-    fn fixture_segment(id: SegmentId, created_at: u128) -> Segment {
-        todo!()
-        /* let cache = Arc::new(Cache::with_capacity_bytes(10 * 1_024 * 1_024));
-
-        let block_index = TwoLevelBlockIndex::new((0, id).into(), cache.clone());
-        let block_index = Arc::new(BlockIndexImpl::TwoLevel(block_index));
-
-        SegmentInner {
-            tree_id: 0,
-            descriptor_table: Arc::new(FileDescriptorTable::new(512, 1)),
-            block_index,
-
-            offsets: FileOffsets {
-                bloom_ptr: BlockOffset(0),
-                range_filter_ptr: BlockOffset(0),
-                index_block_ptr: BlockOffset(0),
-                metadata_ptr: BlockOffset(0),
-                range_tombstones_ptr: BlockOffset(0),
-                tli_ptr: BlockOffset(0),
-                pfx_ptr: BlockOffset(0),
-            },
-
-            metadata: Metadata {
-                data_block_count: 0,
-                index_block_count: 0,
-                data_block_size: 4_096,
-                index_block_size: 4_096,
-                created_at,
-                id,
-                file_size: 1,
-                compression: crate::segment::meta::CompressionType::None,
-                table_type: crate::segment::meta::TableType::Block,
-                item_count: 0,
-                key_count: 0,
-                key_range: KeyRange::new((vec![].into(), vec![].into())),
-                tombstone_count: 0,
-                range_tombstone_count: 0,
-                uncompressed_size: 0,
-                seqnos: (0, created_at as u64),
-            },
-            cache,
-
-            bloom_filter: Some(crate::bloom::BloomFilter::with_fp_rate(1, 0.1)),
-
-            path: "a".into(),
-            is_deleted: AtomicBool::default(),
-        }
-        .into() */
-    }
-
-    #[test]
-    fn maintenance_empty_level() -> crate::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let compactor = Strategy;
-
-        let levels = LevelManifest::create_new(4, tempdir.path().join(LEVELS_MANIFEST_FILE))?;
-
-        assert_eq!(
-            compactor.choose(&levels, &Config::default()),
-            Choice::DoNothing
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn maintenance_below_limit() -> crate::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let compactor = Strategy;
-
-        let mut levels = LevelManifest::create_new(4, tempdir.path().join(LEVELS_MANIFEST_FILE))?;
-        for id in 0..5 {
-            levels.add(fixture_segment(id, u128::from(id)));
-        }
-
-        assert_eq!(
-            compactor.choose(&levels, &Config::default()),
-            Choice::DoNothing
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn maintenance_l0_too_large() -> crate::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let compactor = Strategy;
-
-        let mut levels = LevelManifest::create_new(4, tempdir.path().join(LEVELS_MANIFEST_FILE))?;
-        for id in 0..(L0_SEGMENT_CAP + 2) {
-            levels.add(fixture_segment(id as u64, id as u128));
-        }
-
-        assert_eq!(
-            compactor.choose(&levels, &Config::default()),
-            Choice::Merge(crate::compaction::Input {
-                dest_level: 0,
-                segment_ids: [0, 1, 2].into_iter().collect::<HashSet<_>>(),
-                target_size: u64::MAX
-            })
-        );
-
-        Ok(())
+    fn choose(&self, version: &Version, config: &Config, state: &CompactionState) -> Choice {
+        let (choice, next, done) = if version.iter_tables().next().is_none() {
+            (Choice::DoNothing, None, true)
+        } else {
+            let native = Leveled::default()
+                .with_table_target_size(config.table_target_size)
+                .with_l0_threshold(1)
+                .choose(version, config, state);
+            if native != Choice::DoNothing {
+                (native, self.cursor.clone(), false)
+            } else if !version.l0().is_empty() {
+                (Choice::DoNothing, self.cursor.clone(), false)
+            } else {
+                self.choose_fallback(version, config, state)
+            }
+        };
+        self.record(version, &choice, next, done);
+        choice
     }
 }
- */

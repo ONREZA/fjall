@@ -49,9 +49,11 @@ impl<'a> Ingestion<'a> {
         let mut writer = MultiWriter::new(
             folder.clone(),
             tree.table_id_counter.clone(),
-            64 * 1_024 * 1_024,
+            tree.config.table_target_size,
             6,
         )?
+        .table_partition_prefix_len(tree.config.table_partition_prefix_len)
+        .split_at_cuts(tree.active_maintenance_cuts())
         .use_bloom_policy({
             if tree.config.expect_point_read_hits {
                 crate::config::BloomConstructionPolicy::BitsPerKey(0.0)
@@ -305,6 +307,17 @@ impl<'a> Ingestion<'a> {
                 )
             })
             .collect::<crate::Result<Vec<_>>>()?;
+
+        // A writer may have been created before the epoch began. The version
+        // lock prevents a new epoch from changing cuts until this publication
+        // either succeeds or rejects its uninstalled files.
+        let cuts = self.tree.active_maintenance_cuts();
+        if let Err(error) = super::maintenance_epoch::validate_table_cuts(&cuts, &created_tables) {
+            for table in &created_tables {
+                table.mark_as_deleted(&self.tree.reclaimer);
+            }
+            return Err(error);
+        }
 
         // Upgrade the version with our ingested tables, using the global_seqno
         // we allocated earlier. This ensures the version and all tables share

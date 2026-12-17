@@ -125,6 +125,8 @@ mod path;
 #[doc(hidden)]
 pub mod range;
 
+pub(crate) mod reclaim;
+
 #[doc(hidden)]
 pub mod table;
 
@@ -185,7 +187,11 @@ pub use {
     memtable::{Memtable, MemtableId},
     seqno::SequenceNumberCounter,
     slice::Slice,
+    tree::io_stats::{SstIoReader, SstIoSnapshot, SstOutputSnapshot},
     tree::Tree,
+    tree::{MaintenanceEpoch, MaintenanceStep},
+    tree::{PartitionOutcome, PartitionReceipt, VersionGcHorizon, VersionGcProgress},
+    tree::{ReclamationHorizon, ReclamationProgress},
     value::SeqNo,
     value_type::ValueType,
     vlog::BlobFile,

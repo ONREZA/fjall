@@ -10,6 +10,7 @@ pub(crate) mod leveled;
 pub(crate) mod drop_range;
 pub mod filter;
 mod flavour;
+pub mod maintenance;
 pub(crate) mod major;
 pub(crate) mod movedown;
 pub(crate) mod pulldown;
@@ -91,6 +92,20 @@ pub trait CompactionStrategy {
     #[doc(hidden)]
     fn get_config(&self) -> Vec<KvPair> {
         vec![]
+    }
+
+    /// Nominal SST output size used by this strategy and physical writers.
+    fn table_target_size(&self) -> u64 {
+        64 * 1_024 * 1_024
+    }
+
+    /// Clones a strategy with a different SST target, preserving its other settings.
+    /// Returns `None` when this strategy does not support a startup target override.
+    fn clone_with_table_target_size(
+        &self,
+        _bytes: u64,
+    ) -> Option<std::sync::Arc<dyn CompactionStrategy + Send + Sync>> {
+        None
     }
 
     /// Decides on what to do based on the current state of the LSM-tree's levels

@@ -4,6 +4,154 @@ use std::sync::Arc;
 use test_log::test;
 
 #[test]
+fn disjoint_l0_fragments_do_not_rewrite_intervening_bottom() -> crate::Result<()> {
+    use crate::compaction::{Choice, CompactionStrategy};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Measured {
+        strategy: Strategy,
+        input_bytes: AtomicU64,
+    }
+    impl CompactionStrategy for Measured {
+        fn get_name(&self) -> &'static str {
+            "MeasuredLeveled"
+        }
+        fn choose(&self, version: &Version, cfg: &Config, state: &CompactionState) -> Choice {
+            let choice = self.strategy.choose(version, cfg, state);
+            if let Choice::Move(input) | Choice::Merge(input) = &choice {
+                self.input_bytes.store(
+                    input
+                        .table_ids
+                        .iter()
+                        .filter_map(|id| version.get_table(*id))
+                        .map(Table::file_size)
+                        .sum(),
+                    Ordering::Relaxed,
+                );
+            }
+            choice
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let seqno = SequenceNumberCounter::default();
+    let visible = SequenceNumberCounter::default();
+    let tree = Config::new(dir.path(), seqno.clone(), visible.clone())
+        .bounded_l0(true)
+        .open()?;
+    let value = vec![7; 64 << 10];
+    for key in b'a'..=b'z' {
+        let seq = seqno.next();
+        tree.insert([key], &value, seq);
+        visible.fetch_max(seq + 1);
+    }
+    tree.flush_active_memtable(0)?;
+    tree.major_compact(1, 0)?;
+    let snapshot = visible.get();
+    let seq = seqno.next();
+    tree.insert(*b"z", "new", seq);
+    visible.fetch_max(seq + 1);
+    tree.flush_active_memtable(0)?;
+    let older_fragment = tree.current_version().l0().list_ids();
+    let seq = seqno.next();
+    tree.remove(*b"a", seq);
+    visible.fetch_max(seq + 1);
+    tree.flush_active_memtable(0)?;
+
+    let strategy = Arc::new(Measured {
+        strategy: Strategy {
+            l0_threshold: 1,
+            ..Default::default()
+        },
+        input_bytes: AtomicU64::default(),
+    });
+    assert!(tree.compact_with_report(strategy.clone(), 0)?.0);
+    assert!(older_fragment
+        .iter()
+        .all(|id| !tree.current_version().l0().list_ids().contains(id)));
+    assert!(tree.get(*b"a", u64::MAX)?.is_none());
+    assert_eq!(
+        tree.get(*b"z", u64::MAX)?.as_deref(),
+        Some(b"new".as_slice())
+    );
+    for key in b'b'..b'z' {
+        assert_eq!(
+            tree.get([key], u64::MAX)?.as_deref(),
+            Some(value.as_slice())
+        );
+    }
+    assert_eq!(
+        tree.get(*b"a", snapshot)?.as_deref(),
+        Some(value.as_slice())
+    );
+    assert_eq!(
+        tree.get(*b"z", snapshot)?.as_deref(),
+        Some(value.as_slice())
+    );
+    assert!(
+        strategy.input_bytes.load(Ordering::Relaxed) < 4 * (64 << 10),
+        "one edge fragment must not select the intervening bottom SSTs"
+    );
+    Ok(())
+}
+
+#[test]
+fn oldest_l0_merge_preserves_newer_values_deletes_and_snapshots() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let seqno = SequenceNumberCounter::default();
+    let visible = SequenceNumberCounter::default();
+    let tree = Config::new(dir.path(), seqno.clone(), visible.clone())
+        .bounded_l0(true)
+        .open()?;
+    let seq = seqno.next();
+    tree.insert("key", "old", seq);
+    visible.fetch_max(seq + 1);
+    tree.flush_active_memtable(0)?;
+    let old_snapshot = visible.get();
+    let seq = seqno.next();
+    tree.remove("key", seq);
+    visible.fetch_max(seq + 1);
+    tree.flush_active_memtable(0)?;
+    let deleted_snapshot = visible.get();
+    let strategy = Arc::new(Strategy {
+        l0_threshold: 1,
+        ..Default::default()
+    });
+    assert!(tree.compact_with_report(strategy.clone(), 0)?.0);
+    assert!(tree.get("key", u64::MAX)?.is_none());
+    assert_eq!(
+        tree.get("key", old_snapshot)?.as_deref(),
+        Some(b"old".as_slice())
+    );
+
+    let seq = seqno.next();
+    tree.insert("key", "new", seq);
+    visible.fetch_max(seq + 1);
+    tree.flush_active_memtable(0)?;
+    for _ in 0..3 {
+        tree.compact(strategy.clone(), 0)?;
+        assert_eq!(
+            tree.get("key", u64::MAX)?.as_deref(),
+            Some(b"new".as_slice())
+        );
+        assert_eq!(
+            tree.get("key", old_snapshot)?.as_deref(),
+            Some(b"old".as_slice())
+        );
+        assert!(tree.get("key", deleted_snapshot)?.is_none());
+    }
+    drop(tree);
+    let reopened = Config::new(dir.path(), seqno, visible)
+        .bounded_l0(true)
+        .open()?;
+    assert_eq!(
+        reopened.get("key", u64::MAX)?.as_deref(),
+        Some(b"new".as_slice())
+    );
+    Ok(())
+}
+
+#[test]
 fn leveled_empty_levels() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;
     let tree = Config::new(

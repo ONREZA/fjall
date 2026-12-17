@@ -11,7 +11,7 @@ use lsm_tree::{CompressionType, SeqNo, ValueType};
 use std::{
     fs::{File, OpenOptions},
     hash::Hasher,
-    io::{BufWriter, Seek, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -28,6 +28,50 @@ pub struct Writer {
 
     compression: CompressionType,
     compression_threshold: usize,
+    recovered_existing: bool,
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    #[test]
+    fn recovered_position_follows_truncation_before_new_writes() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("0.jnl");
+        let mut fresh = Writer::create_new(&path)?;
+        assert_eq!(fresh.len()?, PRE_ALLOCATED_BYTES);
+        assert_eq!(fresh.pos()?, 0);
+        drop(fresh);
+
+        std::fs::write(&path, [0x5a; 100])?;
+        let mut recovered = Writer::from_file(&path)?;
+        OpenOptions::new().write(true).open(&path)?.set_len(80)?;
+        assert_eq!(recovered.pos()?, 80);
+        recovered.file.write_all(&[0x42])?;
+        assert_eq!(recovered.pos()?, 81);
+        assert_eq!(recovered.len()?, 81);
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_large_journal_can_rotate_without_new_writes() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("0.jnl");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+        file.set_len(64_000_001)?;
+        drop(file);
+
+        let mut recovered = Writer::from_file(&path)?;
+        assert!(recovered.pos()? > 64_000_000);
+        recovered.rotate()?;
+        assert_eq!(recovered.pos()?, 0);
+        assert!(dir.path().join("1.jnl").exists());
+        Ok(())
+    }
 }
 
 /// The persist mode allows setting the durability guarantee of previous writes
@@ -56,7 +100,16 @@ impl Writer {
     }
 
     pub fn pos(&mut self) -> crate::Result<u64> {
-        self.file.stream_position().map_err(Into::into)
+        if self.recovered_existing {
+            // Recovery may truncate the active journal through a separate reader
+            // after this append handle opens. Seek to its actual end before
+            // deciding whether an idle flush should rotate the journal.
+            self.file.seek(SeekFrom::End(0)).map_err(Into::into)
+        } else {
+            // New journals preallocate space, so their file length is not the
+            // number of bytes written yet.
+            self.file.stream_position().map_err(Into::into)
+        }
     }
 
     pub fn len(&self) -> crate::Result<u64> {
@@ -146,6 +199,7 @@ impl Writer {
             is_buffer_dirty: false,
             compression: CompressionType::None,
             compression_threshold: 0,
+            recovered_existing: false,
         })
     }
 
@@ -179,6 +233,7 @@ impl Writer {
                 is_buffer_dirty: false,
                 compression: CompressionType::None,
                 compression_threshold: 0,
+                recovered_existing: false,
             });
         }
 
@@ -196,6 +251,7 @@ impl Writer {
             is_buffer_dirty: false,
             compression: CompressionType::None,
             compression_threshold: 0,
+            recovered_existing: true,
         })
     }
 

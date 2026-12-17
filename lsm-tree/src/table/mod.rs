@@ -12,6 +12,7 @@ mod inner;
 mod iter;
 mod meta;
 pub(crate) mod multi_writer;
+pub(crate) mod partition;
 mod regions;
 mod scanner;
 pub mod util;
@@ -31,6 +32,7 @@ use crate::{
     cache::Cache,
     descriptor_table::DescriptorTable,
     file_accessor::FileAccessor,
+    reclaim::Reclaimer,
     table::{
         block::{BlockType, ParsedItem},
         block_index::{BlockIndex, FullBlockIndex, TwoLevelBlockIndex, VolatileBlockIndex},
@@ -46,6 +48,7 @@ use iter::Iter;
 use std::{
     borrow::Cow,
     fs::File,
+    io::{Seek, SeekFrom},
     ops::{Bound, RangeBounds},
     path::PathBuf,
     sync::Arc,
@@ -221,7 +224,28 @@ impl Table {
         .map(DataBlock::new)
     }
 
-    /// Returns the (possibly compressed) file size.
+    pub(crate) fn completed_file_bytes(&self) -> Option<u64> {
+        self.0.completed_file_bytes
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "newly recovered table has a unique handle"
+    )]
+    pub(crate) fn with_completed_file_bytes(mut self, bytes: u64) -> Self {
+        // Called only on the unique handle returned by recover.
+        Arc::get_mut(&mut self.0)
+            .expect("freshly recovered table has one owner")
+            .completed_file_bytes = Some(bytes);
+        self
+    }
+
+    /// Returns the full immutable SST length without filesystem access.
+    pub(crate) fn physical_file_size(&self) -> u64 {
+        self.0.physical_file_bytes
+    }
+
+    /// Returns the (possibly compressed) data-block bytes from persisted metadata.
     pub(crate) fn file_size(&self) -> u64 {
         self.metadata.file_size
     }
@@ -468,6 +492,9 @@ impl Table {
             .table_file_opened_uncached
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
+        // SFA also seeks relative to EOF, but does not expose the file length.
+        // Cache it once while opening, separately from fresh writer receipts.
+        let physical_file_bytes = file.seek(SeekFrom::End(0))?;
         let trailer = sfa::Reader::from_reader(&mut file)?;
         let regions = ParsedRegions::parse_from_toc(trailer.toc())?;
 
@@ -576,6 +603,8 @@ impl Table {
             tree_id,
 
             metadata,
+            physical_file_bytes,
+            completed_file_bytes: None,
             regions,
 
             cache,
@@ -589,6 +618,7 @@ impl Table {
             pinned_filter_block,
 
             is_deleted: AtomicBool::default(),
+            deletion_ticket: std::sync::OnceLock::new(),
 
             checksum,
             global_seqno,
@@ -605,7 +635,10 @@ impl Table {
         self.0.checksum
     }
 
-    pub(crate) fn mark_as_deleted(&self) {
+    pub(crate) fn mark_as_deleted(&self, reclaimer: &Reclaimer) {
+        self.0
+            .deletion_ticket
+            .get_or_init(|| reclaimer.register(&self.0.path));
         self.0
             .is_deleted
             .store(true, std::sync::atomic::Ordering::Release);

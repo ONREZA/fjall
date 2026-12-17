@@ -119,6 +119,7 @@ pub struct Iter {
 }
 
 impl Iter {
+    #[cfg_attr(feature = "metrics", expect(clippy::too_many_arguments))]
     pub fn new(
         table_id: GlobalTableId,
         global_seqno: SeqNo,

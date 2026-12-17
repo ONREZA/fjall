@@ -191,6 +191,9 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
                 log::trace!("acquiring journal lock to maybe rotate journal");
                 let mut journal_writer = ctx.supervisor.journal.get_writer()?;
 
+                if task.keyspace.is_poisoned.is_poisoned() {
+                    return Err(crate::Error::Poisoned);
+                }
                 if journal_writer.pos()? > 64_000_000 {
                     #[expect(clippy::expect_used)]
                     let mut journal_manager = ctx
@@ -206,7 +209,9 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
                         ctx.supervisor.build_seqno_map(&keyspaces)
                     };
 
-                    journal_manager.rotate_journal(&mut journal_writer, seqno_map)?;
+                    journal_manager
+                        .rotate_journal(&mut journal_writer, seqno_map)
+                        .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
 
                     if journal_manager.disk_space_used()
                         >= ctx.supervisor.db_config.max_journaling_size_in_bytes
@@ -222,9 +227,6 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
                             keyspace.request_rotation();
                         }
                     }
-                } else {
-                    // https://github.com/fjall-rs/fjall/issues/329
-                    journal_writer.persist(crate::PersistMode::SyncAll)?;
                 }
             }
 
@@ -314,8 +316,8 @@ mod tests {
     fn claim_and_spawn_claims_one_slot_per_worker() {
         let counter = Arc::new(AtomicUsize::new(0));
 
-        let handles = claim_and_spawn(3, &counter, |i| Ok::<_, std::io::Error>(i))
-            .expect("all spawns succeed");
+        let handles =
+            claim_and_spawn(3, &counter, Ok::<_, std::io::Error>).expect("all spawns succeed");
 
         assert_eq!(handles, vec![0, 1, 2]);
         assert_eq!(counter.load(Relaxed), 3);

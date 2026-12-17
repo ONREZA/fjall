@@ -49,7 +49,9 @@ impl<'a> Ingestion<'a> {
         // -----------------
         // |
         // insert seqno=1
-        let _journal_lock = self.keyspace.supervisor.journal.get_writer()?;
+        let mut journal = self.keyspace.supervisor.journal.get_writer()?;
+        // Finishing ingestion can seal and flush the active memtable internally.
+        self.keyspace.sync_before_seal(&mut journal)?;
 
         self.inner
             .finish()

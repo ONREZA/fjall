@@ -14,7 +14,7 @@ use crate::{
 use std::{
     fs::File,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{atomic::AtomicBool, Arc, OnceLock},
 };
 
 /// Blob file writer, may write multiple blob files
@@ -130,6 +130,7 @@ impl MultiWriter {
                 tree_id,
                 path,
                 is_deleted: AtomicBool::new(false),
+                deletion_ticket: OnceLock::new(),
                 id: blob_file_id,
                 file_accessor,
                 meta: Metadata {

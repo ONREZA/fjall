@@ -629,7 +629,7 @@ mod tests {
     fn mvcc_stream_weak_tombstone_priority() -> crate::Result<()> {
         #[rustfmt::skip]
         let vec = stream![
-          "a", "", "T",  
+          "a", "", "T",
           "a", "", "W",
           "a", "new", "V",
           "a", "old", "V",

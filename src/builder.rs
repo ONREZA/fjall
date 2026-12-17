@@ -41,6 +41,51 @@ impl<O: Openable> Builder<O> {
         O::open(self.inner)
     }
 
+    /// Enables incremental Leveled L0 selection for user keyspaces on this open.
+    ///
+    /// By default an overlapping L0 is compacted as a whole. With this enabled,
+    /// each step can instead advance a fragment or coalesce small runs. Existing
+    /// snapshots and disk formats are unchanged. This is not a hard I/O limit.
+    #[must_use]
+    pub fn bounded_l0(mut self, enabled: bool) -> Self {
+        self.inner.bounded_l0 = enabled;
+        self
+    }
+
+    /// Overrides one keyspace's physical SST prefix policy for this database open.
+    ///
+    /// Applied before opening recovered trees and replaying journals, and when
+    /// creating the named keyspace. Existing persisted creation options remain
+    /// unchanged; omitting this override restores their policy on the next open.
+    /// Existing SSTs remain readable and maintenance repacks mixed prefixes.
+    /// Zero disables prefix partitioning for this open.
+    #[must_use]
+    pub fn table_partition_prefix(mut self, name: impl Into<String>, bytes: u8) -> Self {
+        self.inner
+            .table_partition_prefixes
+            .insert(name.into(), bytes);
+        self
+    }
+
+    /// Overrides one keyspace's nominal SST target before open and journal replay.
+    ///
+    /// Applies to ordinary compaction, finite maintenance, flush and ingestion.
+    /// Other strategy settings are preserved. Existing persisted options remain
+    /// unchanged; new keyspaces persist their effective strategy configuration.
+    /// Opening fails if a selected keyspace's strategy cannot be retargeted.
+    /// Existing clean SSTs need no immediate rewrite; dirty maintenance adapts
+    /// oversized legacy SSTs when it next rewrites them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the target is zero.
+    #[must_use]
+    pub fn table_target_size(mut self, name: impl Into<String>, bytes: u64) -> Self {
+        assert!(bytes > 0, "table target size must be positive");
+        self.inner.table_target_sizes.insert(name.into(), bytes);
+        self
+    }
+
     /// Sets the cache capacity in bytes.
     ///
     /// It is recommended to configure the block cache capacity to be ~20-25% of the available memory - or more **if** the data set _fully_ fits into memory.

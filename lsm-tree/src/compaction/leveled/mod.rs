@@ -2,8 +2,13 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
+mod coalesce;
+
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod prefix_tests;
 
 use super::{Choice, CompactionStrategy, Input as CompactionInput};
 use crate::{
@@ -233,6 +238,19 @@ impl Strategy {
 }
 
 impl CompactionStrategy for Strategy {
+    fn table_target_size(&self) -> u64 {
+        self.target_size
+    }
+
+    fn clone_with_table_target_size(
+        &self,
+        bytes: u64,
+    ) -> Option<std::sync::Arc<dyn CompactionStrategy + Send + Sync>> {
+        Some(std::sync::Arc::new(
+            self.clone().with_table_target_size(bytes),
+        ))
+    }
+
     fn get_name(&self) -> &'static str {
         NAME
     }
@@ -274,7 +292,7 @@ impl CompactionStrategy for Strategy {
     }
 
     #[expect(clippy::too_many_lines)]
-    fn choose(&self, version: &Version, _: &Config, state: &CompactionState) -> Choice {
+    fn choose(&self, version: &Version, config: &Config, state: &CompactionState) -> Choice {
         assert!(version.level_count() == 7, "should have exactly 7 levels");
 
         // Trivial move into Lmax
@@ -497,18 +515,114 @@ impl CompactionStrategy for Strategy {
                 return Choice::DoNothing;
             };
 
-            let mut table_ids = first_level.list_ids();
+            if !config.bounded_l0 {
+                let mut table_ids = first_level.list_ids();
+                let range = first_level.aggregate_key_range();
+                let count = table_ids.len();
+                table_ids.extend(
+                    target_level
+                        .iter()
+                        .flat_map(|run| run.get_overlapping(&range))
+                        .map(Table::id),
+                );
+                let can_move = first_level.is_disjoint() && table_ids.len() == count;
+                #[expect(clippy::cast_possible_truncation, reason = "level count is bounded")]
+                let input = CompactionInput {
+                    table_ids,
+                    dest_level: canonical_l1_idx as u8,
+                    canonical_level: 1,
+                    target_size: self.target_size,
+                };
+                return if can_move {
+                    Choice::Move(input)
+                } else {
+                    Choice::Merge(input)
+                };
+            }
 
-            let key_range = first_level.aggregate_key_range();
+            // Consume one fragment from the oldest overlapping run. Newer L0
+            // values and tombstones stay above the destination. Disjoint
+            // flushes may share a run, so use allocation order within it rather
+            // than key order: fresh low keys must not starve an older fragment.
+            let Some(source) = first_level
+                .iter()
+                .next_back()
+                .and_then(|run| run.iter().min_by_key(|table| table.id()))
+            else {
+                return Choice::DoNothing;
+            };
+            let mut table_ids: HashSet<_> = [source.id()].into_iter().collect();
+
+            let key_range = &source.metadata.key_range;
 
             // Get overlapping tables in next level
             let target_level_overlapping_table_ids: Vec<_> = target_level
                 .iter()
-                .flat_map(|run| run.get_overlapping(&key_range))
+                .flat_map(|run| run.get_overlapping(key_range))
                 .map(Table::id)
                 .collect();
 
             table_ids.extend(&target_level_overlapping_table_ids);
+
+            let destination_bytes = target_level_overlapping_table_ids
+                .iter()
+                .filter_map(|id| version.get_table(*id))
+                .map(Table::physical_file_size)
+                .sum::<u64>();
+            if let Some(input) = coalesce::pick_l0_coalesce(
+                version,
+                state.hidden_set(),
+                self.target_size,
+                destination_bytes,
+            ) {
+                return Choice::Merge(input);
+            }
+
+            // Keep the seed range fixed: disjoint edges must not pull in the
+            // intervening destination. Only batch an oldest-closed prefix,
+            // leaving newer values above every unselected older L0 table.
+            // Empty destinations retain the original single-table Move path.
+            if !target_level_overlapping_table_ids.is_empty() {
+                // Count complete SSTs, including index, filter, metadata and trailer.
+                // An oversized original seed keeps its baseline path without additions.
+                let max_input_bytes = self.target_size.saturating_mul(2);
+                let max_input_tables = 32;
+                let mut input_bytes = table_ids
+                    .iter()
+                    .filter_map(|id| version.get_table(*id))
+                    .map(Table::physical_file_size)
+                    .sum::<u64>();
+
+                for run in first_level.iter().rev().skip(1) {
+                    let candidates = run.get_overlapping(key_range);
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    if candidates.iter().any(|table| {
+                        table.metadata.key_range.min() < key_range.min()
+                            || table.metadata.key_range.max() > key_range.max()
+                    }) || state
+                        .hidden_set()
+                        .is_blocked(candidates.iter().map(Table::id))
+                    {
+                        break;
+                    }
+                    let bytes = candidates
+                        .iter()
+                        .map(Table::physical_file_size)
+                        .sum::<u64>();
+                    let next_bytes = input_bytes.saturating_add(bytes);
+                    if next_bytes > max_input_bytes
+                        || table_ids.len().saturating_add(candidates.len()) > max_input_tables
+                    {
+                        break;
+                    }
+                    // The native RunScanner requires a contiguous input slice
+                    // in each run, which get_overlapping preserves.
+                    table_ids.extend(candidates.iter().map(Table::id));
+                    input_bytes = next_bytes;
+                }
+            }
 
             #[expect(
                 clippy::cast_possible_truncation,
@@ -521,7 +635,7 @@ impl CompactionStrategy for Strategy {
                 target_size: self.target_size,
             };
 
-            if target_level_overlapping_table_ids.is_empty() && first_level.is_disjoint() {
+            if target_level_overlapping_table_ids.is_empty() {
                 return Choice::Move(choice);
             }
             return Choice::Merge(choice);

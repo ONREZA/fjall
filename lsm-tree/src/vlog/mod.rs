@@ -19,7 +19,7 @@ use crate::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{atomic::AtomicBool, Arc, OnceLock},
 };
 
 pub fn recover_blob_files(
@@ -110,6 +110,7 @@ pub fn recover_blob_files(
                 path: blob_file_path,
                 meta,
                 is_deleted: AtomicBool::new(false),
+                deletion_ticket: OnceLock::new(),
                 checksum,
                 file_accessor,
                 tree_id,

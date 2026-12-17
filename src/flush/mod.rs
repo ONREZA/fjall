@@ -7,3 +7,6 @@ pub mod task;
 pub mod worker;
 
 pub use task::Task;
+
+#[cfg(test)]
+pub(crate) mod stale_gc_tests;

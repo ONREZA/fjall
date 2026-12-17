@@ -43,6 +43,12 @@ pub enum Error {
     /// Keyspace is deleted
     KeyspaceDeleted,
 
+    /// A clear or keyspace replacement invalidated a captured flush horizon.
+    FlushHorizonInvalidated,
+
+    /// A clear or keyspace replacement invalidated a finite maintenance sweep.
+    MaintenanceEpochInvalidated,
+
     /// Database is locked.
     Locked,
 

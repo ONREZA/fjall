@@ -38,6 +38,18 @@ pub enum Error {
     /// Invalid block header
     InvalidHeader(&'static str),
 
+    /// A physical SST partition did not preserve its source's coverage.
+    InvalidPartition,
+
+    /// Another maintenance epoch already owns this tree.
+    MaintenanceEpochActive,
+
+    /// The epoch was invalidated by a clear or a newer generation.
+    MaintenanceEpochInvalidated,
+
+    /// An SST produced by an earlier writer crosses an active maintenance cut.
+    MaintenanceCutConflict,
+
     /// UTF-8 error
     Utf8(std::str::Utf8Error),
 }

@@ -74,6 +74,8 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
         let path = keyspaces_folder.join(keyspace_id.to_string());
 
         let mut recovered_config = KeyspaceCreateOptions::from_kvs(keyspace_id, &db.meta_keyspace)?;
+        db.config
+            .apply_keyspace_policies(&keyspace_name, &mut recovered_config)?;
 
         // Install compaction filter factory if needed
         if let Some(f) = db
@@ -90,6 +92,7 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
             db.supervisor.seqno.clone(),
             db.supervisor.snapshot_tracker.get_ref(),
         )
+        .bounded_l0(db.config.bounded_l0)
         .use_descriptor_table(db.config.descriptor_table.clone())
         .use_cache(db.config.cache.clone());
 
