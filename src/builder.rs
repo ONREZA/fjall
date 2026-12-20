@@ -67,6 +67,21 @@ impl<O: Openable> Builder<O> {
         self
     }
 
+    /// Sets the data block compression policy for one exact keyspace name.
+    ///
+    /// Applied before journal replay. Existing SSTs keep their own codecs.
+    /// Existing creation options are unchanged on disk. New keyspaces persist
+    /// the effective policy. Journal, index and blob compression are independent.
+    #[must_use]
+    pub fn table_data_compression(
+        mut self,
+        name: impl Into<String>,
+        policy: crate::config::CompressionPolicy,
+    ) -> Self {
+        self.inner.table_compression.insert(name.into(), policy);
+        self
+    }
+
     /// Overrides one keyspace's nominal SST target before open and journal replay.
     ///
     /// Applies to ordinary compaction, finite maintenance, flush and ingestion.

@@ -59,6 +59,8 @@ pub struct Config {
     /// Startup-only physical writer policy overrides, keyed by exact keyspace name.
     pub(crate) table_partition_prefixes: BTreeMap<String, u8>,
 
+    pub(crate) table_compression: BTreeMap<String, crate::config::CompressionPolicy>,
+
     /// Startup-only SST target overrides; existing persisted options remain unchanged.
     pub(crate) table_target_sizes: BTreeMap<String, u64>,
 }
@@ -84,6 +86,9 @@ impl Config {
     ) -> crate::Result<()> {
         if let Some(&bytes) = self.table_partition_prefixes.get(name) {
             options.table_partition_prefix_len = bytes;
+        }
+        if let Some(policy) = self.table_compression.get(name) {
+            options.data_block_compression_policy = policy.clone();
         }
         if let Some(&bytes) = self.table_target_sizes.get(name) {
             options.compaction_strategy = options
@@ -129,6 +134,7 @@ impl Config {
             bounded_l0: false,
             table_partition_prefixes: BTreeMap::new(),
             table_target_sizes: BTreeMap::new(),
+            table_compression: BTreeMap::new(),
         }
     }
 }

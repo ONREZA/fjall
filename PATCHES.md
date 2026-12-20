@@ -151,6 +151,13 @@ replay under the override, snapshot/current values during finite raw repacking,
 unchanged persisted options for the existing keyspace, effective policy for a
 new keyspace, and exact reopen without an override.
 
+`Builder::table_data_compression(name, policy)` selects data block compression
+for future SST writes in the named keyspace, including flushes after journal
+replay. Existing keyspaces retain their stored creation policy on subsequent
+opens without the override. New keyspaces persist the effective policy.
+Mixed SSTs remain readable with all previously used codecs enabled. Index,
+blob and journal compression are configured separately.
+
 `Builder::table_target_size(name, bytes)` applies a startup-only nominal SST
 geometry before opening the selected recovered tree and replaying its journal.
 It clones the Leveled strategy, preserving its L0 threshold and level ratios,
