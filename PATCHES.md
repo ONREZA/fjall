@@ -1,15 +1,14 @@
 # ONREZA Fjall
 
-`main` tracks [Fjall upstream](https://github.com/fjall-rs/fjall) by fast-forward.
-`onreza` carries the shared changes. Merge upstream into this branch without
+Merge [Fjall upstream](https://github.com/fjall-rs/fjall) `main` into `onreza` without
 rewriting published commits. Consumers pin a reviewed full commit ID from
 `onreza` in Cargo.toml and commit Cargo.lock.
 
 The [LSM tree](lsm-tree/PATCHES.md) is a squashed subtree. Its path dependency
 keeps both libraries on the same Git revision. For direct use, prefer Fjall
 re-exports or pin the same repository and commit to avoid distinct Rust types.
-Update the two upstream sources independently and resolve conflicts on a
-working branch based on `onreza`.
+Update both upstream sources on `onreza`. Resolve conflicts and refresh the
+base commits in [FORK.md](FORK.md) before publishing.
 
 ```sh
 git fetch https://github.com/fjall-rs/fjall.git main
